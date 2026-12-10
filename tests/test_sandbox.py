@@ -4,7 +4,6 @@ from sandbox import identity, audit, runner, cache
 SECRET = b"s3cret"
 
 
-# ---- identity ----
 def test_scopes_expiry_and_tampering():
     t = identity.issue(SECRET, "agent-7", "task-1", ["sandbox:run", "repo:read:*"], ttl=60, now=lambda: 1000)
     assert identity.verify(SECRET, t, "repo:read:docs", now=lambda: 1010)["agent"] == "agent-7"
@@ -16,7 +15,6 @@ def test_scopes_expiry_and_tampering():
     with pytest.raises(identity.Denied): identity.verify(b"other", t, "sandbox:run", now=lambda: 1010)
 
 
-# ---- audit ----
 def test_audit_chain_detects_edits(tmp_path):
     p = str(tmp_path / "a.jsonl"); log = audit.AuditLog(p)
     for i in range(3): log.record("a", "t", "act", {"i": i})
@@ -26,7 +24,6 @@ def test_audit_chain_detects_edits(tmp_path):
     assert not audit.AuditLog.verify(p)
 
 
-# ---- sandbox (needs docker + python:3.12-alpine) ----
 def run(tmp_path, code, **kw):
     log = audit.AuditLog(str(tmp_path / "audit.jsonl"))
     tok = identity.issue(SECRET, "agent-1", "task-1", ["sandbox:run"])
@@ -57,7 +54,6 @@ def test_token_without_scope_cannot_run(tmp_path):
     with pytest.raises(identity.Denied): runner.run_in_sandbox(SECRET, tok, log, ["true"])
 
 
-# ---- remote cache ----
 @pytest.fixture
 def server(tmp_path):
     store = cache.Store(str(tmp_path / "c"), max_bytes=3000)
