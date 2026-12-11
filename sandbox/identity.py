@@ -21,7 +21,7 @@ def issue(secret: bytes, agent_id: str, task_id: str, scopes: list, ttl=600, now
 def _check_resource(resource):
     # Globs are matched as strings, so "docs/../secrets" would match "docs/*". Refuse non-canonical paths outright.
     if not isinstance(resource, str) or "\x00" in resource or "\\" in resource or "//" in resource \
-            or any(seg in (".", "..") for seg in resource.split("/")):
+            or any(seg in (".", "..") for seg in resource.replace(":", "/").split("/")):
         raise Denied("non-canonical resource")
 
 
