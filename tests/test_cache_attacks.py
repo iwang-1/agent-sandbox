@@ -124,3 +124,48 @@ def test_attack_flood_of_distinct_uploads_never_exceeds_the_byte_budget(server):
     ts = [threading.Thread(target=w, args=(i,)) for i in range(6)]
     [t.start() for t in ts]; [t.join() for t in ts]
     assert disk_bytes(store) <= BUDGET
+
+
+@pytest.fixture
+def secured(tmp_path):
+    store = cache.Store(str(tmp_path / "c"), max_bytes=BUDGET)
+    srv = cache.make_server(store, token="t0ken", timeout=1); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}", store
+    srv.shutdown(); srv.server_close()
+
+
+def authed(url, token, method="GET", data=None):
+    r = urllib.request.Request(url, data=data, method=method, headers={"Authorization": f"Bearer {token}"} if token is not None else {})
+    try:
+        with urllib.request.urlopen(r) as resp: return resp.status, resp.read()
+    except urllib.error.HTTPError as e: return e.code, b""
+
+
+def test_auth_required_for_every_method_and_nothing_is_stored_without_it(secured):
+    base, store = secured; b = b"blob"
+    for tok in (None, "", "wrong", "t0ken ", "T0KEN"):
+        assert authed(f"{base}/cas/{h(b)}", tok, "PUT", b)[0] == 401
+        assert authed(f"{base}/cas/{h(b)}", tok)[0] == 401 and authed(f"{base}/cas/{h(b)}", tok, "HEAD")[0] == 401
+    assert os.listdir(os.path.join(store.root, "cas")) == []
+    assert authed(f"{base}/cas/{h(b)}", "t0ken", "PUT", b)[0] == 200 and authed(f"{base}/cas/{h(b)}", "t0ken") == (200, b)
+
+
+def test_auth_check_comes_before_key_parsing_so_junk_paths_do_not_probe_anonymously(secured):
+    base, _ = secured
+    assert authed(f"{base}/nope", None)[0] == 401 and authed(f"{base}/nope", "t0ken")[0] == 404
+
+
+def test_attack_stalled_upload_is_dropped_at_the_read_timeout_and_stores_nothing(secured):
+    base, store = secured; b = b"x" * 100
+    s = socket.create_connection(("127.0.0.1", int(base.rsplit(":", 1)[1])), timeout=5)
+    s.sendall(f"PUT /cas/{h(b)} HTTP/1.1\r\nAuthorization: Bearer t0ken\r\nContent-Length: 100\r\n\r\n".encode() + b"x" * 10)
+    t = time.time(); closed = s.recv(10) == b""               # server closes after ~1 s of silence instead of waiting forever
+    assert closed and time.time() - t < 4
+    assert os.listdir(os.path.join(store.root, "cas")) == [] and authed(f"{base}/cas/{h(b)}", "t0ken")[0] == 404
+
+
+def test_attack_silent_connection_is_dropped_and_server_keeps_serving(secured):
+    base, _ = secured
+    idle = socket.create_connection(("127.0.0.1", int(base.rsplit(":", 1)[1])), timeout=5)
+    t = time.time(); assert idle.recv(10) == b"" and time.time() - t < 4
+    assert authed(f"{base}/cas/{h(b'q')}", "t0ken", "PUT", b"q")[0] == 200

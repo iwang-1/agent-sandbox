@@ -24,7 +24,8 @@ def test_attack_network_call_fails(tmp_path):
 
 def test_attack_run_as_root_is_not_possible(tmp_path):
     out, _ = run(tmp_path, "import os; print(os.getuid(), os.getgid(), 'SECRET_ENV' in os.environ)")
-    assert out["stdout"].split() == ["65534", "65534", "False"]
+    uid, gid = runner.sandbox_user()
+    assert out["stdout"].split() == [str(uid), str(gid), "False"] and uid != 0
 
 
 def test_attack_capabilities_are_all_dropped_and_no_new_privs_set(tmp_path):
@@ -52,3 +53,11 @@ def test_timeout_kills_the_task_and_the_container_is_removed_and_audited(tmp_pat
     assert out["timed_out"]
     assert subprocess.run("docker ps -a --filter name=sbx- -q", shell=True, capture_output=True, text=True).stdout.strip() == ""
     assert audit.AuditLog.verify(log.path)
+
+
+def test_work_dir_is_owner_only_on_the_host_while_the_container_user_can_still_write(tmp_path, monkeypatch):
+    made = []; real = runner.tempfile.mkdtemp
+    monkeypatch.setattr(runner.tempfile, "mkdtemp", lambda **k: made.append(real(**k)) or made[-1])
+    out, _ = run(tmp_path, "import os; open('/work/o','w').write('x'); print(oct(os.stat('/work').st_mode & 0o777))", files={"in.txt": "i"})
+    assert out["code"] == 0 and out["stdout"].strip() == "0o700"
+    import os; assert not os.path.exists(made[0])            # removed after the task

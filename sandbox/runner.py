@@ -13,12 +13,18 @@ def stage(work, files):
             raise ValueError(f"file name escapes the work dir: {name!r}")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         with open(dest, "w") as f: f.write(content)
-    os.chmod(work, 0o777)       # container user 65534 must write here; the dir is a fresh mkdtemp copy, never a host path
+
+
+def sandbox_user():
+    """uid:gid the container runs as. The per-task work dir is mode 0700 and owned by this user, so nobody else on the host
+    can read or write it. A non-root host user is reused as is; root falls back to 65534 and the dir is chowned to it."""
+    uid, gid = os.getuid(), os.getgid()
+    return (uid, gid) if uid != 0 else (65534, 65534)
 
 
 def docker_args(name, work, image, mem, cpus, network):
     args = ["docker", "run", "--name", name, "--pull=never", "--read-only", "--cap-drop=ALL",
-            "--security-opt=no-new-privileges", "--user", "65534:65534", "--pids-limit", "64", "--memory", mem, "--memory-swap", mem,
+            "--security-opt=no-new-privileges", "--user", "%d:%d" % sandbox_user(), "--pids-limit", "64", "--memory", mem, "--memory-swap", mem,
             "--cpus", cpus, "--tmpfs", "/tmp:size=16m", "-v", f"{work}:/work:rw", "-w", "/work"]
     if not network: args += ["--network", "none"]
     return args + [image]
@@ -31,8 +37,10 @@ def run_in_sandbox(secret, token, log: AuditLog, command: list, files: dict | No
     claims = verify(secret, token, "sandbox:run")
     if network: verify(secret, token, "sandbox:network")      # opening the network needs its own scope
     name = "sbx-" + uuid.uuid4().hex[:10]
-    work = tempfile.mkdtemp(prefix=name)
-    try: stage(work, files or {})
+    work = tempfile.mkdtemp(prefix=name)           # mode 0700, owned by the host user
+    try:
+        stage(work, files or {})
+        if os.getuid() == 0: shutil.chown(work, 65534, 65534); [shutil.chown(os.path.join(d, n), 65534, 65534) for d, ds, fs in os.walk(work) for n in ds + fs]
     except BaseException: shutil.rmtree(work, ignore_errors=True); raise
     args = docker_args(name, work, image, mem, cpus, network)
     log.record(claims["agent"], claims["task"], "sandbox.start", {"container": name, "cmd": command, "network": network})

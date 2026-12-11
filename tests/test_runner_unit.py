@@ -56,10 +56,23 @@ def test_stage_writes_plain_and_nested_files(tmp_path):
 def test_docker_flags_for_a_default_task():
     a = runner.docker_args("sbx-1", "/w", "img", "128m", "0.5", network=False)
     for flag in ["--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pull=never"]: assert flag in a
-    for pair in [("--network", "none"), ("--user", "65534:65534"), ("--pids-limit", "64"), ("--memory", "128m"), ("--memory-swap", "128m")]:
+    for pair in [("--network", "none"), ("--user", "%d:%d" % runner.sandbox_user()), ("--pids-limit", "64"), ("--memory", "128m"), ("--memory-swap", "128m")]:
         assert a[a.index(pair[0]) + 1] == pair[1]
     assert a[-1] == "img" and "--privileged" not in a and not any(x.startswith("--cap-add") for x in a)
 
 
 def test_docker_flags_omit_network_none_only_when_network_allowed():
     assert "--network" not in runner.docker_args("n", "/w", "img", "1m", "1", network=True)
+
+
+def test_work_dir_is_owner_only_and_never_world_writable(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(runner.subprocess, "run", lambda args, **k: seen.append((args, os.stat([a for a in args if "sbx-" in a and ":/work" in a][0].split(":")[0]).st_mode & 0o777)
+                                                                                if args[1] == "run" else None) or type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+    runner.run_in_sandbox(S, tok(["sandbox:run"]), audit.AuditLog(str(tmp_path / "a.jsonl")), ["true"], files={"in.txt": "x"})
+    mode = next(m for _, m in seen if m is not None)
+    assert mode == 0o700
+
+
+def test_sandbox_user_is_never_root():
+    assert runner.sandbox_user()[0] != 0 and runner.sandbox_user()[1] != 0
