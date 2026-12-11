@@ -4,7 +4,7 @@
 import hashlib, os, re, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-KEY = re.compile(r"^/(cas|ac)/([0-9a-f]{64})$")
+KEY = re.compile(r"/(cas|ac)/([0-9a-f]{64})")   # used with fullmatch: "$" would let a trailing newline through
 
 
 class Store:
@@ -20,7 +20,12 @@ class Store:
             with open(p, "rb") as f: data = f.read()
         except FileNotFoundError:
             return None
-        os.utime(p)                                           # touch: most recently used
+        if kind == "cas" and hashlib.sha256(data).hexdigest() != key:   # blob changed on disk: drop it, never serve it
+            try: os.remove(p)
+            except FileNotFoundError: pass
+            return None
+        try: os.utime(p)                                      # touch: most recently used
+        except FileNotFoundError: pass                        # evicted between read and touch
         return data
 
     def put(self, kind, key, data):
@@ -42,7 +47,7 @@ def make_server(store: Store, port=0):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
         def _m(self):
-            m = KEY.match(self.path)
+            m = KEY.fullmatch(self.path)
             if not m: self.send_error(404); return None
             return m.groups()
         def do_GET(self):
@@ -58,7 +63,11 @@ def make_server(store: Store, port=0):
         def do_PUT(self):
             k = self._m()
             if not k: return
-            data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            try: n = int(self.headers.get("Content-Length", 0))
+            except ValueError: n = -1
+            if n < 0: self.send_error(400, "bad Content-Length"); return
+            if n > store.max: self.send_error(413, "larger than the whole cache budget"); return   # checked before reading the body
+            data = self.rfile.read(n)
             if k[0] == "cas" and hashlib.sha256(data).hexdigest() != k[1]:
                 self.send_error(400, "content hash mismatch"); return      # a cache must never serve poisoned blobs
             store.put(*k, data)
