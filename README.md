@@ -3,55 +3,78 @@
 [![CI](https://github.com/iwang-1/agent-sandbox/actions/workflows/ci.yml/badge.svg)](https://github.com/iwang-1/agent-sandbox/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Infrastructure for running coding agents as first-class, least-privilege, auditable users: a signed identity per task, a throwaway locked-down container per task, a tamper-evident log of what happened, and a shared build cache that refuses poisoned blobs.
+Run coding agents as least-privilege, auditable users: a signed identity per task, a throwaway locked-down container per task, a tamper-evident log of what happened, and a shared build cache that refuses poisoned blobs.
 
-## What's inside
+**This is container-level hardening on a shared kernel. It is not a VM boundary.** Read [Design boundaries](#design-boundaries) before trusting it with anything.
 
-- **Identity (`sandbox/identity.py`)**: per-task HMAC-signed tokens naming the agent, task, resource globs and expiry. `verify()` raises `Denied` for bad signatures, expired tokens, malformed input, non-canonical resources (`..`, `//`, backslash, NUL) and out-of-scope resources.
-- **Key rotation and revocation (`sandbox/keys.py`)**: a `Keyring` stamps each token with a key id and a random token id. Rotate to a new key while old tokens keep working, retire the old key to kill them, revoke one token or a whole task. Revocations persist to a file.
-- **Ephemeral sandboxes (`sandbox/runner.py`)**: one throwaway Docker container per task: no network, read-only root, all capabilities dropped, `no-new-privileges`, non-root (65534), pid, memory (no swap) and CPU limits, writable only in `/work`, hard timeout, always force-removed. Needs a `sandbox:run` scope; `network=True` needs `sandbox:network`. Input file names that escape the work dir are refused.
-- **Audit trail (`sandbox/audit.py`)**: append-only hash-chained JSONL with sequence numbers. Optional HMAC key so the chain cannot be recomputed without it. `verify(path, key, head)` can also check the log ends at a head hash you stored elsewhere.
-- **Remote build cache (`sandbox/cache.py`)**: HTTP cache in the shape Bazel's `--remote_cache` uses (`/cas/<sha256>`, `/ac/<sha256>`), disk-backed, LRU eviction to a byte budget, atomic writes, content-hash checks on upload and on read.
-- **Demo (`demo.py`)**: one task allowed, two out-of-scope tasks denied, audit log verified, then one record edited and the check fails.
+## Results at a glance
 
-## Threat model
+All figures come from committed runs in [`results/`](results/) (one MacBook, Docker in a Linux VM; see [`RESULTS.md`](RESULTS.md) for tables, spread and caveats).
 
-Every row names a test. Container tests live in `tests/docker/` and run only in CI.
+| What | Result |
+|---|---|
+| Tests | 116 pure-Python, 9 container hardening, 22 in-container escape attempts; CI runs them in two jobs |
+| Sandbox start (`run_in_sandbox`, n=30) | median 196 ms, p95 233 ms; plain `docker run` median 227 ms, p95 428 ms (not distinguishable at this n) |
+| Audit log | verify about 200,000 records/s up to 100,000 records; append about 20,000/s (0.05 ms median, flat in log length) |
+| Cache, 4 KiB, 64 clients | PUT 3,430 req/s, GET 3,616 req/s, no errors |
+| Cache, 1 MiB, 16 clients | PUT 1,358 req/s, GET 1,482 req/s (about 1.4 to 1.6 GB/s on loopback) |
+| Token verify | about 158,000/s single thread; 103,523/s through a keyring with 1,000 revocations |
+| Escape attempts blocked | write outside `/work`, network (TCP, DNS, metadata, raw socket), Docker socket, `/proc` kernel files, uid change, `mount`, `unshare`, `mknod`, `chroot`, `ptrace`, clock, module load, fork bomb, huge allocation, full scratch disk |
 
-| Attack | Control | Test that proves it |
-|---|---|---|
-| Forge claims, reuse a stolen signature | HMAC over the token body | `test_attack_forged_claims_with_stolen_signature`, `test_attack_wrong_secret` |
-| Replay a token after it expires | `exp` checked on every verify | `test_attack_replay_after_expiry_and_exact_boundary` |
-| Malformed or junk tokens crash the verifier | Everything parse-related raises `Denied` | `test_attack_garbage_tokens_raise_denied_not_a_crash` |
-| Inject junk into the signature to get a second valid token string | Strict base64 alphabet | `test_attack_signature_with_injected_junk_characters_is_not_a_second_valid_token` |
-| Path traversal against a wildcard scope (`docs/../secrets`) | Non-canonical resources are refused before glob matching | `test_attack_path_traversal_against_a_wildcard_scope` |
-| Escape a narrow glob by prefix or sibling | Full-string `fnmatchcase` | `test_attack_prefix_and_sibling_escapes_from_a_narrow_glob` |
-| Edit an audit record (start, middle, end) | Hash chain | `test_attack_edit_a_field_at_start_middle_end` |
-| Delete, swap, duplicate or insert records | Hash chain plus sequence numbers | `test_attack_delete_a_record_at_start_or_middle_is_caught_by_the_chain_alone`, `test_attack_swap_two_records`, `test_attack_duplicate_a_record`, `test_attack_insert_a_forged_record_in_the_middle` |
-| Truncate the log tail | External `head` hash | `test_attack_truncate_the_tail_is_invisible_without_an_external_head` (shows the limit and the fix) |
-| Rewrite history and recompute every hash | Keyed (HMAC) chain | `test_attack_edit_and_recompute_fails_against_a_keyed_chain` |
-| Append to a log that was already tampered with | Constructor verifies first | `test_attack_append_to_a_tampered_log_is_refused` |
-| Concurrent writers fork the chain | Lock around each record | `test_attack_concurrent_writers_do_not_fork_or_interleave_the_chain` |
-| Poison the cache with a wrong-hash blob | Hash check on PUT | `test_attack_put_wrong_hash_is_rejected_and_stores_nothing`, `test_attack_overwrite_good_blob_with_wrong_content_leaves_good_blob` |
-| Corrupt a blob on disk | Hash check on GET, bad blob dropped | `test_attack_blob_tampered_on_disk_is_never_served` |
-| Oversized or lying `Content-Length` | Rejected with 413 or 400 before the body is read | `test_attack_oversized_body_over_budget_is_rejected`, `test_attack_huge_declared_content_length_is_refused_before_reading` |
-| Concurrent writers corrupt entries | Atomic rename | `test_attack_concurrent_writers_of_same_blob_leave_one_intact_copy`, `test_attack_concurrent_writers_of_same_ac_key_never_produce_a_torn_value` |
-| Fill the disk | LRU eviction to a byte budget | `test_attack_flood_of_distinct_uploads_never_exceeds_the_byte_budget`, `test_lru_eviction_drops_least_recently_used_under_the_budget` |
-| Traversal through cache keys | Strict `fullmatch` on `/cas|ac/<64 hex>` | `test_attack_malformed_or_traversal_keys_are_404` |
-| Use a retired or rotated-out key | Keyring only accepts live key ids | `test_old_tokens_survive_rotation_until_the_old_key_is_retired`, `test_attack_retired_key_cannot_be_used_to_mint_tokens_the_ring_accepts` |
-| Point a token at a different key id | `kid` is inside the signed body | `test_attack_swap_kid_to_point_at_another_key` |
-| Replay a revoked token or task | Revocation list checked after signature | `test_attack_replay_of_a_revoked_token_by_jti`, `test_attack_revoking_a_task_kills_every_token_of_that_task`, `test_revocation_survives_a_restart` |
-| Start a sandbox without the scope, or open the network without its scope | Scope checked before anything runs | `test_attack_token_without_run_scope_cannot_start_and_writes_no_audit_record`, `test_attack_network_requires_its_own_scope` |
-| Input file names that write outside the work dir (`../x`, absolute, symlink) | `stage()` resolves and checks the path | `test_attack_file_name_cannot_escape_the_work_dir`, `test_attack_file_name_through_a_symlink_cannot_escape` |
-| Code in the sandbox writes to the root filesystem | `--read-only` | `test_attack_write_to_root_filesystem_fails` (Docker) |
-| Code in the sandbox reaches the network | `--network none` | `test_attack_network_call_fails` (Docker) |
-| Code runs as root | `--user 65534:65534` | `test_attack_run_as_root_is_not_possible` (Docker) |
-| Code keeps capabilities or gains privileges | `--cap-drop=ALL`, `no-new-privileges` | `test_attack_capabilities_are_all_dropped_and_no_new_privs_set` (Docker) |
-| Memory hog | `--memory` with swap off | `test_attack_memory_hog_is_killed_by_the_memory_limit` (Docker) |
-| Fork bomb | `--pids-limit 64` | `test_attack_fork_bomb_is_capped_by_the_pid_limit` (Docker) |
-| Runaway task or leftover container | Hard timeout, forced removal | `test_timeout_kills_the_task_and_the_container_is_removed_and_audited` (Docker) |
+## Architecture
 
-### Bugs found by these tests and fixed
+```mermaid
+flowchart LR
+    A[Agent task] -->|bearer token| K[Keyring: verify scope, kid, revocation]
+    K -->|allowed| R[Runner]
+    K -->|denied| L
+    R -->|stage inputs| W[(per-task work dir, mode 0700)]
+    R -->|docker run| C[Container: no network, read-only root,<br/>caps dropped, non-root, pid/mem/cpu limits]
+    W <-->|bind mount /work| C
+    R -->|start, end, denied| L[(Hash-chained audit log)]
+    C -.->|optional, cache URL + bearer token| B[Remote cache: /cas, /ac, LRU, atomic writes]
+```
+
+- **Identity (`sandbox/identity.py`)**: HMAC-signed tokens naming agent, task, resource globs and expiry. `verify()` raises `Denied` for bad signatures, expiry, malformed input, non-canonical resources (`..`, `//`, backslash, NUL) and out-of-scope resources.
+- **Keys (`sandbox/keys.py`)**: key id and token id per token; rotate keys, retire old ones, revoke one token or a whole task; revocations persist to a file.
+- **Runner (`sandbox/runner.py`)**: one container per task, always force-removed, hard timeout. `sandbox:run` scope to start; `network=True` needs `sandbox:network`. The work dir is a fresh 0700 `mkdtemp` directory owned by the user the container runs as.
+- **Audit (`sandbox/audit.py`)**: append-only JSONL, each record hashes the previous one. Optional HMAC key; `verify(path, key, head)` can check the log ends at a head hash you stored elsewhere.
+- **Cache (`sandbox/cache.py`)**: the HTTP shape Bazel's `--remote_cache` uses (`/cas/<sha256>`, `/ac/<sha256>`). Disk-backed, in-memory LRU index to a byte budget, atomic writes, hash checks on PUT and GET, optional bearer token, per-connection read timeout.
+
+## Quickstart
+
+```sh
+pip install pytest
+python -m pytest --ignore=tests/docker       # 116 tests, no Docker
+python demo.py --no-container                # scope checks + audit log, no container
+```
+
+With Docker (`docker pull python:3.12-alpine` first):
+
+```sh
+SANDBOX_DOCKER_TESTS=1 python -m pytest tests/docker -v   # 31 container tests, hardening and escapes
+python demo.py                                             # one allowed task in a container, two denied, tamper check
+python bench/run.py all && python bench/report.py          # regenerate results/*.json and RESULTS.md
+```
+
+Using the cache with auth:
+
+```python
+from sandbox import cache
+srv = cache.make_server(cache.Store("/var/cache/sbx", 2**30), port=8080, token="...", timeout=10)
+srv.serve_forever()          # clients send  Authorization: Bearer ...
+```
+
+## Correctness evidence
+
+Every control has a test that attacks it; the full map is in [`docs/threat-model.md`](docs/threat-model.md). Highlights:
+
+- `tests/test_identity_attacks.py`, `tests/test_keys.py`: forged claims, replay after expiry, traversal against wildcard scopes, key swap, revoked and retired keys.
+- `tests/test_audit_attacks.py`: edit, delete, swap, duplicate, insert, truncate (shows the limit), recompute against a keyed chain, concurrent writers.
+- `tests/test_cache_attacks.py`: poisoned and tampered blobs, lying `Content-Length`, concurrent writers, disk flooding, traversal keys, bearer auth, stalled connections, LRU index rebuild.
+- `tests/docker/test_hardening.py`, `tests/docker/test_escapes.py`: hostile code run inside the real container; each escape test requires an explicit `BLOCKED` marker so a payload that crashes early cannot pass.
+
+## Bugs the tests found and fixed
 
 - Scope globs matched `docs/../secrets` against `docs/*`; non-canonical resources are now refused. `..` after a colon is also caught.
 - Junk characters in a token signature were ignored by the base64 decoder, so one token had many valid spellings.
@@ -59,31 +82,39 @@ Every row names a test. Container tests live in `tests/docker/` and run only in 
 - Audit: truncating the tail passed `verify()`, and anyone who could write the file could recompute an unkeyed chain. Added head anchoring and the keyed chain. Both are optional and the plain mode keeps these limits (see below).
 - Cache: no request-size cap, a corrupt blob on disk would be served, and an eviction race could return a 500.
 - Runner: a file name like `../x` in `files` wrote outside the work dir on the host. `network=True` needed no scope.
+- Cache: every PUT stat-ed every file in the cache to evict, so PUT throughput fell as concurrency rose and a 1 MiB, 64-client run produced errors. The benchmark exposed it; the store now keeps an in-memory LRU index (see `RESULTS.md`).
+- Runner: the work dir was `chmod 0777`. It is now a per-task 0700 dir owned by the container's uid.
 
-## Run the tests
+## Measurements
 
-```sh
-pip install pytest
-python -m pytest --ignore=tests/docker     # 109 tests, about 12 s, no Docker
-python demo.py --no-container              # scope checks and audit log without a container
-```
+Raw JSON in [`results/`](results/), rendered tables and caveats in [`RESULTS.md`](RESULTS.md). Startup overhead, audit append and verify against log length, cache PUT and GET under 1 to 64 clients, token verification rate.
 
-With Docker and `docker pull python:3.12-alpine`:
+## Design boundaries
 
-```sh
-SANDBOX_DOCKER_TESTS=1 python -m pytest tests/docker -v    # 8 container tests
-python demo.py
-```
-
-CI (`.github/workflows/ci.yml`, ubuntu-24.04) runs both: a `unit` job and a `docker` job.
-
-## Scope and limits
-
-- **Container-level, not a VM boundary.** The hardening is Docker flags on a shared kernel. I did not attempt container escapes; a kernel bug defeats all of it. Use gVisor or Firecracker if you need a hard boundary.
-- The work directory is `chmod 0777` on the host so the unprivileged container user can write to it.
-- Tokens are symmetric HMAC: whoever can verify can also mint. Tokens are bearer tokens; revocation and short expiry are the only brakes.
+- **Container-level, not a VM boundary.** The hardening is Docker flags on a shared kernel. I did not attempt container escapes beyond the listed tests; a kernel or runtime bug defeats all of it. Use gVisor or Firecracker for a hard boundary.
+- **No real Bazel client run.** `bazel` and `bazelisk` are not installed on the machine where this was built, and installing one means downloading it, which I chose not to do. The cache speaks the documented HTTP protocol shape and is tested with plain HTTP clients only. Whether a real Bazel build gets hits and misses from it is untested. No gRPC, no remote execution API, no sharding.
+- Cache: the bearer token travels over plain HTTP (no TLS); `/ac` entries are not content-verified, so anyone with a valid token can poison `/ac`. It binds to localhost.
+- Tokens are symmetric HMAC bearer tokens: whoever can verify can also mint. Revocation and short expiry are the only brakes.
 - Resources are matched as strings and never decoded: `%2e%2e` stays literal, so callers must not decode before checking.
-- The audit chain without a key can be rewritten consistently by anyone who can write the file. Without an externally stored `head`, truncating the end is invisible. A keyed chain stops the first; neither stops someone who also has the key.
-- The cache has no authentication, no TLS, no read timeout and binds to localhost. `/ac` entries are not content-verified, so anyone who can write to `/ac` can poison it. It was tested with plain HTTP clients, not a real Bazel client or the remote-execution API (no gRPC, no sharding).
-- Key and revocation state is local files, not a distributed service.
-- No production use.
+- The audit chain without a key can be rewritten consistently by anyone who can write the file. Without an externally stored `head`, truncating the end is invisible. A keyed chain stops the first; neither stops someone who has the key.
+- The work-dir ownership fallback for a host process running as root (chown to 65534) has no test.
+- Measurements are one laptop, single runs, Docker in a VM, client and server on the same machine.
+- Key and revocation state is local files, not a distributed service. No production use.
+
+## Repository map
+
+| Path | Responsibility |
+|---|---|
+| `sandbox/identity.py` | Signed task tokens and scope matching |
+| `sandbox/keys.py` | Keyring, rotation, retirement, revocation |
+| `sandbox/runner.py` | Per-task container, work dir, docker flags |
+| `sandbox/audit.py` | Hash-chained audit log |
+| `sandbox/cache.py` | HTTP remote cache with LRU, auth, timeout |
+| `demo.py` | End-to-end demo |
+| `tests/` | Pure-Python attack tests |
+| `tests/docker/` | Container hardening and in-container escape tests |
+| `bench/` | Benchmark runner and `RESULTS.md` generator |
+| `results/` | Committed raw measurements (JSON) |
+| `docs/threat-model.md` | Attack, control, test map |
+| `RESULTS.md` | Evidence report generated from `results/` |
+| `.github/workflows/ci.yml` | `unit` and `docker` jobs |
