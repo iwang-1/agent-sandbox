@@ -3,17 +3,31 @@
    Disk-backed with least-recently-used eviction to a byte budget. Optional bearer-token auth (`token`) and a per-connection
    socket timeout (`timeout`, seconds) so a client that stalls mid-request frees its thread."""
 import hashlib, hmac, os, re, threading, time
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = re.compile(r"/(cas|ac)/([0-9a-f]{64})")   # used with fullmatch: "$" would let a trailing newline through
 
 
 class Store:
+    """LRU order and total size are kept in memory (`index`, oldest first) and rebuilt from file mtimes at start, so a PUT
+    costs O(evicted files), not a stat of every file in the cache."""
     def __init__(self, root, max_bytes):
         self.root, self.max, self.lock = root, max_bytes, threading.Lock()
-        os.makedirs(os.path.join(root, "cas"), exist_ok=True); os.makedirs(os.path.join(root, "ac"), exist_ok=True)
+        for k in ("cas", "ac"): os.makedirs(os.path.join(root, k), exist_ok=True)
+        found = []
+        for k in ("cas", "ac"):
+            for f in os.listdir(os.path.join(root, k)):
+                p = os.path.join(root, k, f)
+                if f.endswith(".tmp"): os.remove(p); continue          # leftover from a crash mid-write
+                found.append((os.stat(p).st_mtime, os.path.getsize(p), p))
+        self.index = OrderedDict((p, size) for _, size, p in sorted(found)); self.total = sum(self.index.values())
 
     def path(self, kind, key): return os.path.join(self.root, kind, key)
+
+    def _drop(self, p):
+        with self.lock:
+            self.total -= self.index.pop(p, 0)
 
     def get(self, kind, key):
         p = self.path(kind, key)
@@ -24,24 +38,21 @@ class Store:
         if kind == "cas" and hashlib.sha256(data).hexdigest() != key:   # blob changed on disk: drop it, never serve it
             try: os.remove(p)
             except FileNotFoundError: pass
-            return None
-        try: os.utime(p)                                      # touch: most recently used
-        except FileNotFoundError: pass                        # evicted between read and touch
+            self._drop(p); return None
+        with self.lock:
+            if p in self.index: self.index.move_to_end(p)               # most recently used
         return data
 
     def put(self, kind, key, data):
-        tmp = self.path(kind, key) + f".{threading.get_ident()}.tmp"
+        p = self.path(kind, key); tmp = p + f".{threading.get_ident()}.tmp"
         with open(tmp, "wb") as f: f.write(data)
-        os.replace(tmp, self.path(kind, key))                 # atomic: concurrent readers never see partial files
-        with self.lock: self._evict()
-
-    def _evict(self):
-        files = [(os.stat(p).st_mtime, os.path.getsize(p), p) for k in ("cas", "ac")
-                 for p in (os.path.join(self.root, k, f) for f in os.listdir(os.path.join(self.root, k))) if not p.endswith(".tmp")]
-        total = sum(s for _, s, _ in files)
-        for _, size, p in sorted(files):
-            if total <= self.max: break
-            os.remove(p); total -= size
+        with self.lock:
+            os.replace(tmp, p)                                          # atomic: concurrent readers never see partial files
+            self.total += len(data) - self.index.pop(p, 0); self.index[p] = len(data)
+            while self.total > self.max and self.index:
+                old, size = self.index.popitem(last=False); self.total -= size
+                try: os.remove(old)
+                except FileNotFoundError: pass
 
 
 def make_server(store: Store, port=0, token=None, timeout=10):

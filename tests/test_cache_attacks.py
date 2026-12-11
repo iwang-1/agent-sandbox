@@ -169,3 +169,14 @@ def test_attack_silent_connection_is_dropped_and_server_keeps_serving(secured):
     idle = socket.create_connection(("127.0.0.1", int(base.rsplit(":", 1)[1])), timeout=5)
     t = time.time(); assert idle.recv(10) == b"" and time.time() - t < 4
     assert authed(f"{base}/cas/{h(b'q')}", "t0ken", "PUT", b"q")[0] == 200
+
+
+def test_store_rebuilds_its_lru_index_after_a_restart_and_still_respects_the_budget(tmp_path):
+    s = cache.Store(str(tmp_path / "c"), max_bytes=1000)
+    blobs = [bytes([i]) * 400 for i in range(2)]
+    for i, b in enumerate(blobs): s.put("cas", h(b), b); os.utime(s.path("cas", h(b)), (100 + i, 100 + i))
+    open(os.path.join(s.root, "cas", "x.1.tmp"), "wb").write(b"junk")      # crash leftover
+    s2 = cache.Store(s.root, max_bytes=1000)
+    assert s2.total == 800 and not os.path.exists(os.path.join(s.root, "cas", "x.1.tmp"))
+    new = b"n" * 400; s2.put("cas", h(new), new)
+    assert s2.get("cas", h(blobs[0])) is None and s2.get("cas", h(blobs[1])) == blobs[1] and s2.total == 800
