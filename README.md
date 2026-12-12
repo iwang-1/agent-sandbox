@@ -7,13 +7,40 @@ Run coding agents as least-privilege, auditable users: a signed identity per tas
 
 **This is container-level hardening on a shared kernel. It is not a VM boundary.** Read [Design boundaries](#design-boundaries) before trusting it with anything.
 
+## Inspect an agent run in one command
+
+```sh
+python -m sandbox.report --demo
+python -m sandbox.report --demo --format html > lifetimes.html
+python -m sandbox.report --demo --format json | diff - results/lifecycle-demo.json
+```
+
+Open `lifetimes.html` locally. The example uses the Python standard library
+and six synthetic attempts. The first unit test exits with an error, its retry
+finishes, and the package task has no recorded end. The striped bar makes that
+unfinished work visible. The example timings are fixtures, separate from the
+Docker measurements below.
+
+![Offline lifecycle report with overlapping attempts, a successful retry and one unfinished task](results/lifecycle.png)
+
+For a completed, unkeyed run, replace `--demo` with the log path.
+Use `--strict` in CI to print the report and exit 1 for an empty run,
+an unsuccessful attempt or a cleanup failure. A successful retry leaves
+the earlier attempt visible. Malformed records produce a diagnostic and exit 2.
+
+The [reporter](sandbox/report.py) pairs starts and ends by container ID in
+one pass. Peak concurrency uses event order. The runner measures execution
+and cleanup separately with a monotonic clock. Percentiles use nearest rank
+and exclude missing measurements from older logs. Reports include task and
+agent labels but omit commands, stdout and stderr.
+
 ## Results at a glance
 
 All figures come from committed runs in [`results/`](results/) (one MacBook, Docker in a Linux VM; see [`RESULTS.md`](RESULTS.md) for tables, spread and caveats).
 
 | What | Result |
 |---|---|
-| Tests | 116 pure-Python, 9 container hardening, 22 in-container escape attempts; CI runs them in two jobs |
+| Tests | Two jobs cover Python and Docker, including [12 lifecycle checks](tests/test_report.py) |
 | Sandbox start (`run_in_sandbox`, n=30) | median 196 ms, p95 233 ms; plain `docker run` median 227 ms, p95 428 ms (not distinguishable at this n) |
 | Audit log | verify about 200,000 records/s up to 100,000 records; append about 20,000/s (0.05 ms median, flat in log length) |
 | Cache, 4 KiB, 64 clients | PUT 3,430 req/s, GET 3,616 req/s, no errors |
@@ -45,7 +72,7 @@ flowchart LR
 
 ```sh
 pip install pytest
-python -m pytest --ignore=tests/docker       # 116 tests, no Docker
+python -m pytest --ignore=tests/docker       # local tests, no Docker
 python demo.py --no-container                # scope checks + audit log, no container
 ```
 
@@ -108,6 +135,7 @@ Raw JSON in [`results/`](results/), rendered tables and caveats in [`RESULTS.md`
 | `sandbox/identity.py` | Signed task tokens and scope matching |
 | `sandbox/keys.py` | Keyring, rotation, retirement, revocation |
 | `sandbox/runner.py` | Per-task container, work dir, docker flags |
+| `sandbox/report.py`, `sandbox/report_html.py` | Offline text, JSON and HTML task reports |
 | `sandbox/audit.py` | Hash-chained audit log |
 | `sandbox/cache.py` | HTTP remote cache with LRU, auth, timeout |
 | `demo.py` | End-to-end demo |

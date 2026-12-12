@@ -1,0 +1,103 @@
+{
+  "records": 11,
+  "started": 6,
+  "completed": 5,
+  "peak_in_flight": 3,
+  "outcomes": {
+    "success": 3,
+    "nonzero": 1,
+    "timeout": 1,
+    "runner_error": 0,
+    "unfinished": 1
+  },
+  "cleanup_failures": 0,
+  "execution": {
+    "samples": 5,
+    "p50_ns": 312000000,
+    "p95_ns": 750000000,
+    "p99_ns": 750000000,
+    "p100_ns": 750000000
+  },
+  "cleanup": {
+    "samples": 5,
+    "p50_ns": 22000000,
+    "p95_ns": 31000000,
+    "p99_ns": 31000000,
+    "p100_ns": 31000000
+  },
+  "attempts": [
+    {
+      "container": "demo-1",
+      "agent": "build",
+      "task": "compile",
+      "start_record": 0,
+      "end_record": 5,
+      "outcome": "success",
+      "code": 0,
+      "duration_ns": 420000000,
+      "cleanup_ns": 28000000,
+      "cleanup_failed": false
+    },
+    {
+      "container": "demo-2",
+      "agent": "checks",
+      "task": "lint",
+      "start_record": 1,
+      "end_record": 2,
+      "outcome": "success",
+      "code": 0,
+      "duration_ns": 86000000,
+      "cleanup_ns": 17000000,
+      "cleanup_failed": false
+    },
+    {
+      "container": "demo-3",
+      "agent": "checks",
+      "task": "unit",
+      "start_record": 3,
+      "end_record": 6,
+      "outcome": "nonzero",
+      "code": 1,
+      "duration_ns": 240000000,
+      "cleanup_ns": 22000000,
+      "cleanup_failed": false
+    },
+    {
+      "container": "demo-4",
+      "agent": "docs",
+      "task": "render",
+      "start_record": 4,
+      "end_record": 8,
+      "outcome": "timeout",
+      "code": -1,
+      "duration_ns": 750000000,
+      "cleanup_ns": 31000000,
+      "cleanup_failed": false
+    },
+    {
+      "container": "demo-5",
+      "agent": "checks",
+      "task": "unit",
+      "start_record": 7,
+      "end_record": 10,
+      "outcome": "success",
+      "code": 0,
+      "duration_ns": 312000000,
+      "cleanup_ns": 21000000,
+      "cleanup_failed": false
+    },
+    {
+      "container": "demo-6",
+      "agent": "build",
+      "task": "package",
+      "start_record": 9,
+      "end_record": null,
+      "outcome": "unfinished",
+      "code": null,
+      "duration_ns": null,
+      "cleanup_ns": null,
+      "cleanup_failed": null
+    }
+  ],
+  "synthetic_demo": true
+}

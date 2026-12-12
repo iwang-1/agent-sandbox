@@ -31,16 +31,28 @@ class AuditLog:
             self.prev, self.seq = rec["hash"], self.seq + 1
 
     @staticmethod
-    def verify(path, key=None, head=None) -> bool:
-        """True if the chain is intact (and, when `head` is given, ends exactly at that hash)."""
+    def records(path, key=None, head=None):
+        """Read a log in one pass. Exhaust the iterator before publishing derived results."""
         prev, seq = GENESIS, 0
+        with open(path) as f:
+            for line in f:
+                rec = json.loads(line)
+                h = rec.pop("hash")
+                if (rec["prev"] != prev or rec["seq"] != seq
+                        or not hmac.compare_digest(_digest(rec, key), h)):
+                    raise ValueError(f"audit log failed verification at record {seq}")
+                prev, seq = h, seq + 1
+                rec["hash"] = h
+                yield rec
+        if head is not None and prev != head:
+            raise ValueError("audit log does not end at the supplied head")
+
+    @staticmethod
+    def verify(path, key=None, head=None) -> bool:
+        """True if the chain is intact and the optional final head matches."""
         try:
-            with open(path) as f:
-                for line in f:
-                    rec = json.loads(line)
-                    h = rec.pop("hash")
-                    if rec["prev"] != prev or rec["seq"] != seq or not hmac.compare_digest(_digest(rec, key), h): return False
-                    prev, seq = h, seq + 1
+            for _ in AuditLog.records(path, key, head):
+                pass
         except (ValueError, KeyError, TypeError, OSError):
             return False
-        return head is None or prev == head
+        return True

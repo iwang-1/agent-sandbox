@@ -1,5 +1,5 @@
 """One short-lived, locked-down container per task."""
-import subprocess, uuid, os, shutil, tempfile
+import subprocess, uuid, os, shutil, tempfile, time
 from .identity import verify
 from .audit import AuditLog
 
@@ -30,27 +30,68 @@ def docker_args(name, work, image, mem, cpus, network):
     return args + [image]
 
 
-def run_in_sandbox(secret, token, log: AuditLog, command: list, files: dict | None = None, image="python:3.12-alpine",
-                   timeout=20, mem="128m", cpus="0.5", network=False):
-    """Check the token for `sandbox:run`, then run `command` in a throwaway container: no network, read-only root,
-    all caps dropped, non-root, pid/mem/cpu limited, writable only in /work (tmpfs-sized copy of `files`). Always removed."""
+def _remove_container(name):
+    """Return a diagnostic category without logging Docker output."""
+    try:
+        result = subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return type(exc).__name__
+    if result.returncode:
+        return f"exit_{result.returncode}"
+    return None
+
+
+def run_in_sandbox(secret, token, log: AuditLog, command: list, files: dict | None = None,
+                   image="python:3.12-alpine", timeout=20, mem="128m", cpus="0.5", network=False):
+    """Run a command in a fresh task directory and record execution and cleanup separately."""
     claims = verify(secret, token, "sandbox:run")
-    if network: verify(secret, token, "sandbox:network")      # opening the network needs its own scope
+    if network:
+        verify(secret, token, "sandbox:network")
     name = "sbx-" + uuid.uuid4().hex[:10]
-    work = tempfile.mkdtemp(prefix=name)           # mode 0700, owned by the host user
+    work = tempfile.mkdtemp(prefix=name)
     try:
         stage(work, files or {})
-        if os.getuid() == 0: shutil.chown(work, 65534, 65534); [shutil.chown(os.path.join(d, n), 65534, 65534) for d, ds, fs in os.walk(work) for n in ds + fs]
-    except BaseException: shutil.rmtree(work, ignore_errors=True); raise
-    args = docker_args(name, work, image, mem, cpus, network)
-    log.record(claims["agent"], claims["task"], "sandbox.start", {"container": name, "cmd": command, "network": network})
-    try:
-        r = subprocess.run(args + command, capture_output=True, text=True, timeout=timeout)
-        out = {"code": r.returncode, "stdout": r.stdout, "stderr": r.stderr, "timed_out": False}
-    except subprocess.TimeoutExpired:
-        out = {"code": -1, "stdout": "", "stderr": "timeout", "timed_out": True}
-    finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)     # container never outlives the task
+        if os.getuid() == 0:
+            shutil.chown(work, 65534, 65534)
+            for directory, dirs, files_in_dir in os.walk(work):
+                for entry in dirs + files_in_dir:
+                    shutil.chown(os.path.join(directory, entry), 65534, 65534)
+        args = docker_args(name, work, image, mem, cpus, network)
+        log.record(claims["agent"], claims["task"], "sandbox.start",
+                   {"container": name, "cmd": command, "network": network})
+    except BaseException:
         shutil.rmtree(work, ignore_errors=True)
-    log.record(claims["agent"], claims["task"], "sandbox.end", {"container": name, "code": out["code"], "timed_out": out["timed_out"]})
+        raise
+
+    end = {"container": name, "code": None, "timed_out": False}
+    start = time.monotonic_ns()
+    try:
+        result = subprocess.run(args + command, capture_output=True, text=True, timeout=timeout)
+        end["code"] = result.returncode
+        out = {"code": result.returncode, "stdout": result.stdout,
+               "stderr": result.stderr, "timed_out": False}
+    except subprocess.TimeoutExpired:
+        end.update(code=-1, timed_out=True)
+        out = {"code": -1, "stdout": "", "stderr": "timeout", "timed_out": True}
+    except BaseException as exc:
+        end["runner_error"] = type(exc).__name__
+        raise
+    finally:
+        finished = time.monotonic_ns()
+        end["duration_ns"] = finished - start
+        cleanup = {}
+        try:
+            removal_error = _remove_container(name)
+            if removal_error:
+                cleanup["container"] = removal_error
+        finally:
+            try:
+                shutil.rmtree(work)
+            except OSError as exc:
+                cleanup["work_dir"] = type(exc).__name__
+            end["cleanup_ns"] = time.monotonic_ns() - finished
+            end["cleanup_errors"] = cleanup
+            log.record(claims["agent"], claims["task"], "sandbox.end", end)
+    if cleanup:
+        raise RuntimeError(f"cleanup failed for {name}: {cleanup}")
     return out
