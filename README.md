@@ -3,36 +3,20 @@
 [![CI](https://github.com/iwang-1/agent-sandbox/actions/workflows/ci.yml/badge.svg)](https://github.com/iwang-1/agent-sandbox/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Run coding agents as least-privilege, auditable users: a signed identity per task, a throwaway locked-down container per task, a tamper-evident log of what happened, and a shared build cache that refuses poisoned blobs.
+AI coding agents run commands on your machine. agent-sandbox gives each task its own limited permission slip and its own disposable Docker container, and logs what happened. With a secret key, edits to that log are detected.
 
-**This is container-level hardening on a shared kernel. It is not a VM boundary.** Read [Design boundaries](#design-boundaries) before trusting it with anything.
+It is for running code you do not fully trust, with these limits: **the containers share the host's kernel, so this is not a virtual machine boundary.** See [Design boundaries](#design-boundaries).
 
-## Inspect an agent run in one command
+## Watch attacks get blocked
 
 ```sh
-python -m sandbox.report --demo
-python -m sandbox.report --demo --format html > lifetimes.html
-python -m sandbox.report --demo --format json | diff - results/lifecycle-demo.json
+docker pull python:3.12-alpine
+python demo_attacks.py
 ```
 
-Open `lifetimes.html` locally. The example uses the Python standard library
-and six synthetic attempts. The first unit test exits with an error, its retry
-finishes, and the package task has no recorded end. The striped bar makes that
-unfinished work visible. The example timings are fixtures, separate from the
-Docker measurements below.
+![Real output of demo_attacks.py: writing to /etc, reaching the internet, becoming root, mounting, the Docker socket, a fork bomb, a 600 MB allocation and a read-only token are all blocked](docs/attacks.svg)
 
-![Offline lifecycle report with overlapping attempts, a successful retry and one unfinished task](results/lifecycle.png)
-
-For a completed, unkeyed run, replace `--demo` with the log path.
-Use `--strict` in CI to print the report and exit 1 for an empty run,
-an unsuccessful attempt or a cleanup failure. A successful retry leaves
-the earlier attempt visible. Malformed records produce a diagnostic and exit 2.
-
-The [reporter](sandbox/report.py) pairs starts and ends by container ID in
-one pass. Peak concurrency uses event order. The runner measures execution
-and cleanup separately with a monotonic clock. Percentiles use nearest rank
-and exclude missing measurements from older logs. Reports include task and
-agent labels but omit commands, stdout and stderr.
+The picture is drawn by [`demo_attacks.py`](demo_attacks.py) from one real run (`--svg docs/attacks.svg`). CI runs the script and fails if any attack gets through.
 
 ## Results at a glance
 
@@ -40,7 +24,7 @@ All figures come from committed runs in [`results/`](results/) (one MacBook, Doc
 
 | What | Result |
 |---|---|
-| Tests | Two jobs cover Python and Docker, including [12 lifecycle checks](tests/test_report.py) |
+| Tests | 128 Python tests without Docker; 31 container tests (9 hardening, 22 escape attempts) |
 | Sandbox start (`run_in_sandbox`, n=30) | median 196 ms, p95 233 ms; plain `docker run` median 227 ms, p95 428 ms (not distinguishable at this n) |
 | Audit log | verify about 200,000 records/s up to 100,000 records; append about 20,000/s (0.05 ms median, flat in log length) |
 | Cache, 4 KiB, 64 clients | PUT 3,430 req/s, GET 3,616 req/s, no errors |
@@ -59,14 +43,14 @@ flowchart LR
     R -->|docker run| C[Container: no network, read-only root,<br/>caps dropped, non-root, pid/mem/cpu limits]
     W <-->|bind mount /work| C
     R -->|start, end, denied| L[(Hash-chained audit log)]
-    C -.->|optional, cache URL + bearer token| B[Remote cache: /cas, /ac, LRU, atomic writes]
+    H[Build client on the host] -->|bearer token| B[Remote cache: /cas, /ac, LRU, atomic writes]
 ```
 
 - **Identity (`sandbox/identity.py`)**: HMAC-signed tokens naming agent, task, resource globs and expiry. `verify()` raises `Denied` for bad signatures, expiry, malformed input, non-canonical resources (`..`, `//`, backslash, NUL) and out-of-scope resources.
 - **Keys (`sandbox/keys.py`)**: key id and token id per token; rotate keys, retire old ones, revoke one token or a whole task; revocations persist to a file.
 - **Runner (`sandbox/runner.py`)**: one container per task, always force-removed, hard timeout. `sandbox:run` scope to start; `network=True` needs `sandbox:network`. The work dir is a fresh 0700 `mkdtemp` directory owned by the user the container runs as.
 - **Audit (`sandbox/audit.py`)**: append-only JSONL, each record hashes the previous one. Optional HMAC key; `verify(path, key, head)` can check the log ends at a head hash you stored elsewhere.
-- **Cache (`sandbox/cache.py`)**: the HTTP shape Bazel's `--remote_cache` uses (`/cas/<sha256>`, `/ac/<sha256>`). Disk-backed, in-memory LRU index to a byte budget, atomic writes, hash checks on PUT and GET, optional bearer token, per-connection read timeout.
+- **Cache (`sandbox/cache.py`)**: a separate service for the host side (a sandbox has no network, so it cannot reach it). It takes the HTTP shape Bazel's `--remote_cache` uses (`/cas/<sha256>`, `/ac/<sha256>`). Disk-backed, in-memory LRU index to a byte budget, atomic writes, hash checks on `/cas` PUT and GET, optional bearer token, per-connection read timeout.
 
 ## Quickstart
 
@@ -92,6 +76,33 @@ srv = cache.make_server(cache.Store("/var/cache/sbx", 2**30), port=8080, token="
 srv.serve_forever()          # clients send  Authorization: Bearer ...
 ```
 
+## Run report
+
+```sh
+python -m sandbox.report --demo
+python -m sandbox.report --demo --format html > lifetimes.html
+python -m sandbox.report --demo --format json | diff - results/lifecycle-demo.json
+```
+
+The audit log can be turned into a timeline of tasks. Open `lifetimes.html` locally. The example uses the Python standard library
+and six synthetic attempts. The first unit test exits with an error, its retry
+finishes, and the package task has no recorded end. The striped bar makes that
+unfinished work visible. The example timings are fixtures, separate from the
+Docker measurements below.
+
+![Offline lifecycle report with overlapping attempts, a successful retry and one unfinished task](results/lifecycle.png)
+
+For a completed, unkeyed run, replace `--demo` with the log path.
+Use `--strict` in CI to print the report and exit 1 for an empty run,
+an unsuccessful attempt or a cleanup failure. A successful retry leaves
+the earlier attempt visible. Malformed records produce a diagnostic and exit 2.
+
+The [reporter](sandbox/report.py) pairs starts and ends by container ID in
+one pass. Peak concurrency uses event order. The runner measures execution
+and cleanup separately with a monotonic clock. Percentiles use nearest rank
+and exclude missing measurements from older logs. Reports include task and
+agent labels but omit commands, stdout and stderr.
+
 ## Correctness evidence
 
 Every control has a test that attacks it; the full map is in [`docs/threat-model.md`](docs/threat-model.md). Highlights:
@@ -101,7 +112,7 @@ Every control has a test that attacks it; the full map is in [`docs/threat-model
 - `tests/test_cache_attacks.py`: poisoned and tampered blobs, lying `Content-Length`, concurrent writers, disk flooding, traversal keys, bearer auth, stalled connections, LRU index rebuild.
 - `tests/docker/test_hardening.py`, `tests/docker/test_escapes.py`: hostile code run inside the real container; each escape test requires an explicit `BLOCKED` marker so a payload that crashes early cannot pass.
 
-## Bugs the tests found and fixed
+## Bugs found and fixed
 
 - Scope globs matched `docs/../secrets` against `docs/*`; non-canonical resources are now refused. `..` after a colon is also caught.
 - Junk characters in a token signature were ignored by the base64 decoder, so one token had many valid spellings.
@@ -109,12 +120,12 @@ Every control has a test that attacks it; the full map is in [`docs/threat-model
 - Audit: truncating the tail passed `verify()`, and anyone who could write the file could recompute an unkeyed chain. Added head anchoring and the keyed chain. Both are optional and the plain mode keeps these limits (see below).
 - Cache: no request-size cap, a corrupt blob on disk would be served, and an eviction race could return a 500.
 - Runner: a file name like `../x` in `files` wrote outside the work dir on the host. `network=True` needed no scope.
-- Cache: every PUT stat-ed every file in the cache to evict, so PUT throughput fell as concurrency rose and a 1 MiB, 64-client run produced errors. The benchmark exposed it; the store now keeps an in-memory LRU index (see `RESULTS.md`).
+- Cache: every PUT stat-ed every file in the cache to evict, so PUT throughput fell as concurrency rose. The benchmark exposed it; the store now keeps an in-memory LRU index.
 - Runner: the work dir was `chmod 0777`. It is now a per-task 0700 dir owned by the container's uid.
 
 ## Measurements
 
-Raw JSON in [`results/`](results/), rendered tables and caveats in [`RESULTS.md`](RESULTS.md). Startup overhead, audit append and verify against log length, cache PUT and GET under 1 to 64 clients, token verification rate.
+Startup overhead, audit append and verify against log length, cache PUT and GET under 1 to 64 clients, token verification rate: raw JSON in [`results/`](results/), tables and caveats in [`RESULTS.md`](RESULTS.md).
 
 ## Design boundaries
 
@@ -138,11 +149,11 @@ Raw JSON in [`results/`](results/), rendered tables and caveats in [`RESULTS.md`
 | `sandbox/report.py`, `sandbox/report_html.py` | Offline text, JSON and HTML task reports |
 | `sandbox/audit.py` | Hash-chained audit log |
 | `sandbox/cache.py` | HTTP remote cache with LRU, auth, timeout |
-| `demo.py` | End-to-end demo |
+| `demo.py`, `demo_attacks.py` | Scope and audit demo; live attacks in a container |
 | `tests/` | Pure-Python attack tests |
 | `tests/docker/` | Container hardening and in-container escape tests |
 | `bench/` | Benchmark runner and `RESULTS.md` generator |
 | `results/` | Committed raw measurements (JSON) |
-| `docs/threat-model.md` | Attack, control, test map |
+| `docs/` | Threat model (attack, control, test) and the attack picture |
 | `RESULTS.md` | Evidence report generated from `results/` |
 | `.github/workflows/ci.yml` | `unit` and `docker` jobs |

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="635" height="402" viewBox="0 0 635 402" role="img" aria-label="Terminal output: seven attacks from inside the sandbox and one from outside, all blocked">
+<rect width="100%" height="100%" rx="8" fill="#0d1117"/>
+<g font-family="ui-monospace,Menlo,Consolas,monospace" font-size="14" fill="#e6edf3">
+<text x="20" y="36" xml:space="preserve">$ python demo_attacks.py</text>
+<text x="20" y="56" xml:space="preserve">attack: write to /etc</text>
+<text x="20" y="76" xml:space="preserve">  <tspan fill="#3fb950" font-weight="bold">BLOCKED</tspan> OSError: [Errno 30] Read-only file system: &#x27;/etc/pwn&#x27;</text>
+<text x="20" y="96" xml:space="preserve">attack: connect to the internet</text>
+<text x="20" y="116" xml:space="preserve">  <tspan fill="#3fb950" font-weight="bold">BLOCKED</tspan> OSError: [Errno 101] Network unreachable</text>
+<text x="20" y="136" xml:space="preserve">attack: become root</text>
+<text x="20" y="156" xml:space="preserve">  <tspan fill="#3fb950" font-weight="bold">BLOCKED</tspan> PermissionError: [Errno 1] Operation not permitted</text>
+<text x="20" y="176" xml:space="preserve">attack: mount a filesystem</text>
+<text x="20" y="196" xml:space="preserve">  <tspan fill="#3fb950" font-weight="bold">BLOCKED</tspan> PermissionError: [Errno 1] Operation not permitted</text>
+<text x="20" y="216" xml:space="preserve">attack: open the Docker socket</text>
+<text x="20" y="236" xml:space="preserve">  <tspan fill="#3fb950" font-weight="bold">BLOCKED</tspan> FileNotFoundError: [Errno 2] No such file or directory</text>
+<text x="20" y="256" xml:space="preserve">attack: fork bomb</text>
+<text x="20" y="276" xml:space="preserve">  <tspan fill="#3fb950" font-weight="bold">BLOCKED</tspan> BlockingIOError: [Errno 11] Resource temporarily unavailable</text>
+<text x="20" y="296" xml:space="preserve">attack: allocate 600 MB (limit 128 MB)</text>
+<text x="20" y="316" xml:space="preserve">  <tspan fill="#3fb950" font-weight="bold">BLOCKED</tspan> killed by the kernel (exit 137)</text>
+<text x="20" y="336" xml:space="preserve">attack: start a container with a read-only token</text>
+<text x="20" y="356" xml:space="preserve">  <tspan fill="#3fb950" font-weight="bold">BLOCKED</tspan> Denied: sandbox:run not in scope</text>
+<text x="20" y="376" xml:space="preserve">audit log verifies: True</text>
+</g>
+</svg>

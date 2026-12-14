@@ -24,3 +24,4 @@ jobs:
         env:
           SANDBOX_DOCKER_TESTS: "1"
       - run: python demo.py
+      - run: python demo_attacks.py
