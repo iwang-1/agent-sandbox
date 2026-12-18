@@ -47,17 +47,17 @@ def _handle(conn, allow, block_private, log):
             buf += chunk
         parts = buf.split(b"\r\n", 1)[0].decode("latin-1").split()
         if len(parts) != 3 or parts[0] != "CONNECT":
-            conn.sendall(b"HTTP/1.1 405 CONNECT only\r\nContent-Length: 0\r\n\r\n"); log("DENY non-CONNECT request"); return
+            log("DENY non-CONNECT request"); conn.sendall(b"HTTP/1.1 405 CONNECT only\r\nContent-Length: 0\r\n\r\n"); return
         host, _, port = parts[1].rpartition(":")
         try: port = int(port)
-        except ValueError: conn.sendall(b"HTTP/1.1 400 bad target\r\nContent-Length: 0\r\n\r\n"); log("DENY malformed target"); return
+        except ValueError: log("DENY malformed target"); conn.sendall(b"HTTP/1.1 400 bad target\r\nContent-Length: 0\r\n\r\n"); return
         try: addr = check(host.strip("[]"), port, allow, block_private)
         except PermissionError as e:
-            conn.sendall(b"HTTP/1.1 403 denied\r\nContent-Length: 0\r\n\r\n"); log(f"DENY {host}:{port} ({e})"); return
+            log(f"DENY {host}:{port} ({e})"); conn.sendall(b"HTTP/1.1 403 denied\r\nContent-Length: 0\r\n\r\n"); return
         try: up = socket.create_connection((addr, port), 10)
-        except OSError: conn.sendall(b"HTTP/1.1 502 upstream failed\r\nContent-Length: 0\r\n\r\n"); log(f"FAIL {host}:{port}"); return
+        except OSError: log(f"FAIL {host}:{port}"); conn.sendall(b"HTTP/1.1 502 upstream failed\r\nContent-Length: 0\r\n\r\n"); return
         with up:
-            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n"); log(f"ALLOW {host}:{port}")
+            log(f"ALLOW {host}:{port}"); conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             conn.settimeout(None); _relay(conn, up)
     except OSError:
         pass
