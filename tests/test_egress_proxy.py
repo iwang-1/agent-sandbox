@@ -42,7 +42,8 @@ def test_parse_allow_defaults_to_443_and_lowercases():
 def test_allowed_host_is_tunnelled_and_logged(origin):
     port, got = origin; pp, logs, srv = start(f"127.0.0.1:{port}", block_private=False)
     s, head = connect(pp, f"127.0.0.1:{port}")
-    assert head.startswith(b"HTTP/1.1 200") and s.recv(100).endswith(b"hello from origin") and logs == [f"ALLOW 127.0.0.1:{port}"]
+    body = head + s.recv(100)      # the origin bytes may arrive with the tunnel reply
+    assert head.startswith(b"HTTP/1.1 200") and body.endswith(b"hello from origin") and logs == [f"ALLOW 127.0.0.1:{port}"]
     srv.close()
 
 
