@@ -24,7 +24,7 @@ All figures come from committed runs in [`results/`](results/) (one MacBook, Doc
 
 | What | Result |
 |---|---|
-| Tests | 128 Python tests without Docker; 35 container tests (9 hardening, 26 escape attempts) |
+| Tests | 142 Python tests without Docker; 43 container tests (9 hardening, 26 escape attempts, 8 egress) |
 | Sandbox start (`run_in_sandbox`, n=30) | median 213 ms, p95 266 ms; plain `docker run` median 211 ms, p95 223 ms (not distinguishable at this n) |
 | Audit log | verify about 200,000 records/s up to 100,000 records; append about 20,000/s (0.05 ms median, flat in log length) |
 | Cache, 4 KiB, 64 clients | PUT 3,430 req/s, GET 3,616 req/s, no errors |
@@ -40,15 +40,19 @@ flowchart LR
     K -->|allowed| R[Runner]
     K -->|denied| L
     R -->|stage inputs| W[(per-task input dir, mode 0700)]
+    R -.->|allow_hosts| P[Allowlisting proxy container]
     R -->|docker run| C[Container: no network, read-only root, /work is a<br/>64 MiB tmpfs, caps dropped, non-root, pid/mem/cpu limits]
     W -->|read-only mount /in| C
     R -->|start, end, denied| L[(Hash-chained audit log)]
+    C -.->|internal network, only route| P
+    P -.->|allowlisted hosts only| N((Internet))
     H[Build client on the host] -->|bearer token| B[Remote cache: /cas, /ac, LRU, atomic writes]
 ```
 
 - **Identity (`sandbox/identity.py`)**: HMAC-signed tokens naming agent, task, resource globs and expiry. `verify()` raises `Denied` for bad signatures, expiry, malformed input, non-canonical resources (`..`, `//`, backslash, NUL) and out-of-scope resources.
 - **Keys (`sandbox/keys.py`)**: key id and token id per token; rotate keys, retire old ones, revoke one token or a whole task; revocations persist to a file.
-- **Runner (`sandbox/runner.py`)**: one container per task, always force-removed, hard timeout. `sandbox:run` scope to start; `network=True` needs `sandbox:network`. Inputs sit in a fresh 0700 host directory mounted read-only at `/in`; `/work` is a 64 MiB tmpfs, so a task cannot use host disk. At most 1 MiB of stdout and of stderr is kept (`max_output`); past that the container is killed and the result says `truncated`.
+- **Runner (`sandbox/runner.py`)**: one container per task, always force-removed, hard timeout. `sandbox:run` scope to start. Network is off by default. `allow_hosts=["pypi.org"]` opens only those hosts (see below); `network=True` is the unrestricted option and needs `sandbox:network`. Inputs sit in a fresh 0700 host directory mounted read-only at `/in`; `/work` is a 64 MiB tmpfs, so a task cannot use host disk. At most 1 MiB of stdout and of stderr is kept (`max_output`); past that the container is killed and the result says `truncated`.
+- **Egress allowlist (`sandbox/egress_proxy.py`, `Egress` in the runner)**: with `allow_hosts`, the sandbox sits on a per-task Docker `--internal` network whose only neighbour is a small CONNECT proxy container. The proxy tunnels only to `host[:port]` entries (port defaults to 443), resolves each name once and refuses non-public addresses (loopback, LAN, metadata) unless `egress_allow_private=True`. Each host needs its own token scope, `sandbox:network:<host>`; the general `sandbox:network` scope grants none. The proxy's ALLOW and DENY lines go into the `sandbox.end` audit record. HTTPS and other tunnelled traffic only: plain `http://` through the proxy gets 405.
 - **Audit (`sandbox/audit.py`)**: append-only JSONL, each record hashes the previous one. Optional HMAC key; `verify(path, key, head)` can check the log ends at a head hash you stored elsewhere.
 - **Cache (`sandbox/cache.py`)**: a separate service for the host side (a sandbox has no network, so it cannot reach it). It takes the HTTP shape Bazel's `--remote_cache` uses (`/cas/<sha256>`, `/ac/<sha256>`). Disk-backed, in-memory LRU index to a byte budget, atomic writes, hash checks on `/cas` PUT and GET, optional bearer token, per-connection read timeout.
 
@@ -63,7 +67,7 @@ python demo.py --no-container                # scope checks + audit log, no cont
 With Docker (`docker pull python:3.12-alpine` first):
 
 ```sh
-SANDBOX_DOCKER_TESTS=1 python -m pytest tests/docker -v   # 35 container tests, hardening and escapes
+SANDBOX_DOCKER_TESTS=1 python -m pytest tests/docker -v   # 43 container tests: hardening, escapes, egress
 python demo.py                                             # one allowed task in a container, two denied, tamper check
 python bench/run.py all && python bench/report.py          # regenerate results/*.json and RESULTS.md
 ```
@@ -136,6 +140,7 @@ Startup overhead, audit append and verify against log length, cache PUT and GET 
 - Tokens are symmetric HMAC bearer tokens: whoever can verify can also mint. Revocation and short expiry are the only brakes.
 - Resources are matched as strings and never decoded: `%2e%2e` stays literal, so callers must not decode before checking.
 - The audit chain without a key can be rewritten consistently by anyone who can write the file. Without an externally stored `head`, truncating the end is invisible. A keyed chain stops the first; neither stops someone who has the key.
+- Egress allowlist limits where a sandbox can connect, not what it sends there: code allowed to reach a host can send anything to it, including data from its inputs. Hosts are matched by name; a shared host (a CDN, a code-hosting site) is as open as everything on it. The sandbox itself cannot resolve outside names (tested); only the proxy resolves them, and those lookups are not logged.
 - The input-dir ownership fallback for a host process running as root (chown to 65534) has no test.
 - Measurements are one laptop, single runs, Docker in a VM, client and server on the same machine.
 - Key and revocation state is local files, not a distributed service. No production use.
@@ -149,6 +154,7 @@ Startup overhead, audit append and verify against log length, cache PUT and GET 
 | `sandbox/runner.py` | Per-task container, input dir, docker flags, output cap |
 | `sandbox/report.py`, `sandbox/report_html.py` | Offline text, JSON and HTML task reports |
 | `sandbox/audit.py` | Hash-chained audit log |
+| `sandbox/egress_proxy.py` | Allowlisting CONNECT proxy |
 | `sandbox/cache.py` | HTTP remote cache with LRU, auth, timeout |
 | `demo.py`, `demo_attacks.py` | Scope and audit demo; live attacks in a container |
 | `tests/` | Pure-Python attack tests |

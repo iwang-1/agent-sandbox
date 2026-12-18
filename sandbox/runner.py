@@ -27,13 +27,54 @@ def sandbox_user():
     return (uid, gid) if uid != 0 else (65534, 65534)
 
 
-def docker_args(name, work, image, mem, cpus, network):
+def docker_args(name, work, image, mem, cpus, network, env=None):
     args = ["docker", "run", "--name", name, "--pull=never", "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--user", "%d:%d" % sandbox_user(), "--pids-limit", "64", "--memory", mem, "--memory-swap", mem,
             "--cpus", cpus, "--tmpfs", "/tmp:size=16m", "--tmpfs", "/work:size=%s,mode=0700,uid=%d,gid=%d" % (SCRATCH, *sandbox_user()),
             "-v", f"{work}:/in:ro", "-w", "/work"]
-    if not network: args += ["--network", "none"]
+    if isinstance(network, str): args += ["--network", network]          # a per-task internal network (egress allowlist)
+    elif not network: args += ["--network", "none"]
+    for k, v in (env or {}).items(): args += ["-e", f"{k}={v}"]
     return args + [image]
+
+
+class Egress:
+    """A per-task `--internal` Docker network plus an allowlisting CONNECT proxy container. The sandbox is attached to the
+    internal network only: it has no route anywhere except the proxy, and the proxy only tunnels to allowlisted hosts."""
+    def __init__(self, name, hosts, image, allow_private):
+        self.net, self.proxy, self.errors = name + "-net", name + "-proxy", []
+        src = open(os.path.join(os.path.dirname(__file__), "egress_proxy.py")).read()
+        try:
+            self._docker("network", "create", "--internal", self.net)
+            self._docker("run", "-d", "--name", self.proxy, "--pull=never", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                         "--user", "%d:%d" % sandbox_user(), "--pids-limit", "128", "--memory", "64m", "-e", "ALLOW=" + ",".join(hosts),
+                         "-e", "BLOCK_PRIVATE=" + ("0" if allow_private else "1"), image, "python", "-c", src)
+            self._docker("network", "connect", self.net, self.proxy)
+            for _ in range(60):
+                if "ready" in self._docker("logs", self.proxy).stdout: break
+                time.sleep(0.25)
+            else: raise RuntimeError("egress proxy did not start")
+        except BaseException:
+            self.stop(); raise
+
+    @staticmethod
+    def _docker(*a):
+        r = subprocess.run(["docker", *a], capture_output=True, text=True, timeout=30)
+        if r.returncode: raise RuntimeError(f"docker {a[0]} {a[1] if len(a) > 1 else ''} failed")
+        return r
+
+    @property
+    def env(self):
+        url = f"http://{self.proxy}:3128"
+        return {k: url for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")}
+
+    def stop(self):
+        """Remove proxy and network; return the proxy's allow/deny lines (first 200)."""
+        r = subprocess.run(["docker", "logs", self.proxy], capture_output=True, text=True, timeout=30)
+        lines = [l for l in r.stdout.splitlines() if l.split(" ", 1)[0] in ("ALLOW", "DENY", "FAIL")][:200]
+        for cmd in (["rm", "-f", self.proxy], ["network", "rm", self.net]):
+            if subprocess.run(["docker", *cmd], capture_output=True, timeout=30).returncode and cmd[0] == "network": self.errors.append("network")
+        return lines
 
 
 def _remove_container(name):
@@ -70,11 +111,15 @@ def _execute(args, timeout, cap, name):
 
 
 def run_in_sandbox(secret, token, log: AuditLog, command: list, files: dict | None = None,
-                   image="python:3.12-alpine", timeout=20, mem="128m", cpus="0.5", network=False, max_output=1 << 20):
+                   image="python:3.12-alpine", timeout=20, mem="128m", cpus="0.5", network=False, max_output=1 << 20,
+                   allow_hosts=None, egress_allow_private=False):
     """Run a command in a fresh container and record execution and cleanup separately."""
     claims = verify(secret, token, "sandbox:run")
     if network:
-        verify(secret, token, "sandbox:network")
+        verify(secret, token, "sandbox:network")        # unrestricted network: its own scope
+    hosts = list(allow_hosts or [])
+    if hosts and network: raise ValueError("use either network=True or allow_hosts, not both")
+    for h in hosts: verify(secret, token, "sandbox:network:" + h.split(":")[0])   # one scope per host
     name = "sbx-" + uuid.uuid4().hex[:10]
     work = tempfile.mkdtemp(prefix=name)
     try:
@@ -84,9 +129,10 @@ def run_in_sandbox(secret, token, log: AuditLog, command: list, files: dict | No
             for directory, dirs, files_in_dir in os.walk(work):
                 for entry in dirs + files_in_dir:
                     shutil.chown(os.path.join(directory, entry), 65534, 65534)
-        args = docker_args(name, work, image, mem, cpus, network)
+        eg = Egress(name, hosts, image, egress_allow_private) if hosts else None
+        args = docker_args(name, work, image, mem, cpus, eg.net if eg else network, eg.env if eg else None)
         log.record(claims["agent"], claims["task"], "sandbox.start",
-                   {"container": name, "cmd": command, "network": network})
+                   {"container": name, "cmd": command, "network": network, **({"allow_hosts": hosts} if hosts else {})})
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
@@ -108,6 +154,9 @@ def run_in_sandbox(secret, token, log: AuditLog, command: list, files: dict | No
         finished = time.monotonic_ns()
         end["duration_ns"] = finished - start
         cleanup = {}
+        if eg:
+            end["egress"] = eg.stop()
+            if eg.errors: cleanup["egress_network"] = "failed"
         try:
             removal_error = _remove_container(name)
             if removal_error:
