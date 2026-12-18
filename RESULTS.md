@@ -2,18 +2,18 @@
 
 Everything here is read from the raw JSON in [`results/`](results/) by `bench/report.py`. To reproduce: `python bench/run.py all && python bench/report.py`.
 
-Machine: macOS-27.2.1-arm64-arm-64bit-Mach-O, 14 cores, Python 3.13.9, Docker server 29.8.0 linux/arm64, run on 2026-12-11.
+Machine: macOS-27.2.1-arm64-arm-64bit-Mach-O, 14 cores, Python 3.13.9, Docker server 29.8.0 linux/arm64, run on 2026-12-18.
 Docker on a Mac runs containers in a Linux VM, so absolute container numbers will differ on a Linux host. Client and server share this one machine over loopback. These are single runs on one laptop, not a benchmark suite: use them for ratios and shape, not as absolute claims.
 
 ## Sandbox startup (ms, `true` in `python:3.12-alpine`, n=30 each, one warm-up run not counted)
 
 | Path | median | p95 | p99 |
 |---|---:|---:|---:|
-| plain `docker run --rm` | 227 | 428 | 432 |
-| `docker run` with the sandbox flags only | 167 | 509 | 526 |
-| `run_in_sandbox` (token check, work dir, audit records, flags, removal) | 196 | 233 | 249 |
+| plain `docker run --rm` | 211 | 223 | 270 |
+| `docker run` with the sandbox flags only | 172 | 207 | 405 |
+| `run_in_sandbox` (token check, work dir, audit records, flags, removal) | 213 | 266 | 432 |
 
-The full sandbox path's median is -30 ms against plain `docker run`. With n=30 and this much run-to-run spread (plain run: min 191, max 432) the three medians are not distinguishable: the hardening flags and the Python wrapper do not add a cost visible above Docker's own start time here.
+The full sandbox path's median is +2 ms against plain `docker run`. With n=30 and this much run-to-run spread (plain run: min 192, max 270) the three medians are not distinguishable: the hardening flags and the Python wrapper do not add a cost visible above Docker's own start time here.
 
 ## Audit log
 

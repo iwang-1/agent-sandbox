@@ -53,9 +53,9 @@ Every row names a control and the test that exercises it. Rows marked `(Docker)`
 
 | Attack | Control | Test |
 |---|---|---|
-| Write outside `/work` on the root filesystem | `--read-only` | `test_attack_write_outside_work_dir_on_root_fs` (Docker) |
+| Write outside the scratch dir on the root filesystem | `--read-only` | `test_attack_write_outside_work_dir_on_root_fs` (Docker) |
 | Write to `/proc/sys`, `sysrq-trigger`, `/sys` | non-root user, Docker's read-only `/proc/sys` and `/sys` | `test_attack_write_to_sys_and_proc_sys` (Docker) |
-| Symlink from `/work` to a host file | The container sees its own image, not the host filesystem | `test_attack_symlink_from_work_to_host_file_does_not_expose_host` (Docker) |
+| Symlink from the scratch dir to a host file | The container sees its own image, not the host filesystem | `test_attack_symlink_from_work_to_host_file_does_not_expose_host` (Docker) |
 | TCP connect to an external address | `--network none` | `test_attack_tcp_connect_to_external_ip` (Docker) |
 | DNS lookup | `--network none` | `test_attack_dns_lookup` (Docker) |
 | Reach the cloud metadata address | `--network none` | `test_attack_cloud_metadata_endpoint` (Docker) |
@@ -72,7 +72,10 @@ Every row names a control and the test that exercises it. Rows marked `(Docker)`
 | Fork bomb | `--pids-limit 64` | `test_attack_fork_bomb_stops_at_pid_limit` (Docker) |
 | Huge allocation | `--memory` with swap off (killed, exit 137) | `test_attack_huge_allocation_is_killed_by_memory_limit` (Docker) |
 | Fill the scratch disk | 16 MiB `tmpfs` for `/tmp` | `test_attack_fill_work_dir_does_not_fill_the_host_beyond_the_task` (Docker) |
-| Another host user reads or writes a task's work dir | Per-task `mkdtemp` dir, mode 0700, owned by the container's uid | `test_work_dir_is_owner_only_on_the_host_while_the_container_user_can_still_write` (Docker), `test_work_dir_is_owner_only_and_never_world_writable` |
+| Another host user reads or writes a task's input dir | Per-task `mkdtemp` dir, mode 0700, owned by the container's uid, mounted read-only | `test_host_input_dir_is_owner_only_and_removed_after_the_task` (Docker), `test_input_dir_is_owner_only_read_only_mount_and_work_is_a_capped_tmpfs` |
+| Fill the host disk through the scratch dir | `/work` is a 64 MiB tmpfs, not a host mount | `test_attack_fill_the_scratch_dir_stops_at_its_size_cap` (Docker) |
+| Modify the staged inputs | `/in` is mounted read-only | `test_attack_input_files_are_read_only_inside_the_sandbox` (Docker) |
+| Print gigabytes to exhaust the host process | Per-stream cap (`max_output`, 1 MiB), container killed past it | `test_attack_print_gigabytes_cannot_exhaust_the_host_process`, `test_attack_stderr_flood_is_capped_too` (Docker) |
 | Unauthenticated client uses the cache | Optional bearer token, constant-time compare, checked before any other work | `test_auth_required_for_every_method_and_nothing_is_stored_without_it`, `test_auth_check_comes_before_key_parsing_so_junk_paths_do_not_probe_anonymously` |
 | Client stalls mid-request to hold server threads | Per-connection socket timeout | `test_attack_stalled_upload_is_dropped_at_the_read_timeout_and_stores_nothing`, `test_attack_silent_connection_is_dropped_and_server_keeps_serving` |
 
@@ -86,5 +89,5 @@ Every row names a control and the test that exercises it. Rows marked `(Docker)`
 - Tail truncation of the audit log is detectable only against an externally stored head hash. A keyed chain stops history rewrite but not someone who has the key.
 - Tokens are symmetric HMAC bearer tokens; whoever verifies can mint.
 - The cache's `/ac` entries are not content-verified. The cache has no TLS: a bearer token over plain HTTP is only as private as the network path, so bind it to loopback or put TLS in front.
-- The `root` branch of `sandbox_user()` (chown the work dir to 65534 when the host process runs as uid 0) has no test: the machines used here run as a normal user.
+- The `root` branch of `sandbox_user()` (chown the input dir to 65534 when the host process runs as uid 0) has no test: the machines used here run as a normal user.
 - Not tested against a real Bazel client (see README, Design boundaries).

@@ -24,13 +24,13 @@ All figures come from committed runs in [`results/`](results/) (one MacBook, Doc
 
 | What | Result |
 |---|---|
-| Tests | 128 Python tests without Docker; 31 container tests (9 hardening, 22 escape attempts) |
-| Sandbox start (`run_in_sandbox`, n=30) | median 196 ms, p95 233 ms; plain `docker run` median 227 ms, p95 428 ms (not distinguishable at this n) |
+| Tests | 128 Python tests without Docker; 35 container tests (9 hardening, 26 escape attempts) |
+| Sandbox start (`run_in_sandbox`, n=30) | median 213 ms, p95 266 ms; plain `docker run` median 211 ms, p95 223 ms (not distinguishable at this n) |
 | Audit log | verify about 200,000 records/s up to 100,000 records; append about 20,000/s (0.05 ms median, flat in log length) |
 | Cache, 4 KiB, 64 clients | PUT 3,430 req/s, GET 3,616 req/s, no errors |
 | Cache, 1 MiB, 16 clients | PUT 1,358 req/s, GET 1,482 req/s (about 1.4 to 1.6 GB/s on loopback) |
 | Token verify | about 158,000/s single thread; 103,523/s through a keyring with 1,000 revocations |
-| Escape attempts blocked | write outside `/work`, network (TCP, DNS, metadata, raw socket), Docker socket, `/proc` kernel files, uid change, `mount`, `unshare`, `mknod`, `chroot`, `ptrace`, clock, module load, fork bomb, huge allocation, full scratch disk |
+| Escape attempts blocked | write outside the scratch dir, network (TCP, DNS, metadata, raw socket), Docker socket, `/proc` kernel files, uid change, `mount`, `unshare`, `mknod`, `chroot`, `ptrace`, clock, module load, fork bomb, huge allocation, full scratch disk, gigabytes of output |
 
 ## Architecture
 
@@ -39,16 +39,16 @@ flowchart LR
     A[Agent task] -->|bearer token| K[Keyring: verify scope, kid, revocation]
     K -->|allowed| R[Runner]
     K -->|denied| L
-    R -->|stage inputs| W[(per-task work dir, mode 0700)]
-    R -->|docker run| C[Container: no network, read-only root,<br/>caps dropped, non-root, pid/mem/cpu limits]
-    W <-->|bind mount /work| C
+    R -->|stage inputs| W[(per-task input dir, mode 0700)]
+    R -->|docker run| C[Container: no network, read-only root, /work is a<br/>64 MiB tmpfs, caps dropped, non-root, pid/mem/cpu limits]
+    W -->|read-only mount /in| C
     R -->|start, end, denied| L[(Hash-chained audit log)]
     H[Build client on the host] -->|bearer token| B[Remote cache: /cas, /ac, LRU, atomic writes]
 ```
 
 - **Identity (`sandbox/identity.py`)**: HMAC-signed tokens naming agent, task, resource globs and expiry. `verify()` raises `Denied` for bad signatures, expiry, malformed input, non-canonical resources (`..`, `//`, backslash, NUL) and out-of-scope resources.
 - **Keys (`sandbox/keys.py`)**: key id and token id per token; rotate keys, retire old ones, revoke one token or a whole task; revocations persist to a file.
-- **Runner (`sandbox/runner.py`)**: one container per task, always force-removed, hard timeout. `sandbox:run` scope to start; `network=True` needs `sandbox:network`. The work dir is a fresh 0700 `mkdtemp` directory owned by the user the container runs as.
+- **Runner (`sandbox/runner.py`)**: one container per task, always force-removed, hard timeout. `sandbox:run` scope to start; `network=True` needs `sandbox:network`. Inputs sit in a fresh 0700 host directory mounted read-only at `/in`; `/work` is a 64 MiB tmpfs, so a task cannot use host disk. At most 1 MiB of stdout and of stderr is kept (`max_output`); past that the container is killed and the result says `truncated`.
 - **Audit (`sandbox/audit.py`)**: append-only JSONL, each record hashes the previous one. Optional HMAC key; `verify(path, key, head)` can check the log ends at a head hash you stored elsewhere.
 - **Cache (`sandbox/cache.py`)**: a separate service for the host side (a sandbox has no network, so it cannot reach it). It takes the HTTP shape Bazel's `--remote_cache` uses (`/cas/<sha256>`, `/ac/<sha256>`). Disk-backed, in-memory LRU index to a byte budget, atomic writes, hash checks on `/cas` PUT and GET, optional bearer token, per-connection read timeout.
 
@@ -63,7 +63,7 @@ python demo.py --no-container                # scope checks + audit log, no cont
 With Docker (`docker pull python:3.12-alpine` first):
 
 ```sh
-SANDBOX_DOCKER_TESTS=1 python -m pytest tests/docker -v   # 31 container tests, hardening and escapes
+SANDBOX_DOCKER_TESTS=1 python -m pytest tests/docker -v   # 35 container tests, hardening and escapes
 python demo.py                                             # one allowed task in a container, two denied, tamper check
 python bench/run.py all && python bench/report.py          # regenerate results/*.json and RESULTS.md
 ```
@@ -121,7 +121,8 @@ Every control has a test that attacks it; the full map is in [`docs/threat-model
 - Cache: no request-size cap, a corrupt blob on disk would be served, and an eviction race could return a 500.
 - Runner: a file name like `../x` in `files` wrote outside the work dir on the host. `network=True` needed no scope.
 - Cache: every PUT stat-ed every file in the cache to evict, so PUT throughput fell as concurrency rose. The benchmark exposed it; the store now keeps an in-memory LRU index.
-- Runner: the work dir was `chmod 0777`. It is now a per-task 0700 dir owned by the container's uid.
+- Runner: the work dir was `chmod 0777`, and `/work` was a host bind mount with no size limit: a task could write 200 MiB to the host's disk (reproduced, then fixed with a read-only `/in` and a capped tmpfs `/work`).
+- Runner: stdout and stderr were buffered whole in the host process, so a task could print gigabytes. Output is now capped and the container killed past the cap.
 
 ## Measurements
 
@@ -135,7 +136,7 @@ Startup overhead, audit append and verify against log length, cache PUT and GET 
 - Tokens are symmetric HMAC bearer tokens: whoever can verify can also mint. Revocation and short expiry are the only brakes.
 - Resources are matched as strings and never decoded: `%2e%2e` stays literal, so callers must not decode before checking.
 - The audit chain without a key can be rewritten consistently by anyone who can write the file. Without an externally stored `head`, truncating the end is invisible. A keyed chain stops the first; neither stops someone who has the key.
-- The work-dir ownership fallback for a host process running as root (chown to 65534) has no test.
+- The input-dir ownership fallback for a host process running as root (chown to 65534) has no test.
 - Measurements are one laptop, single runs, Docker in a VM, client and server on the same machine.
 - Key and revocation state is local files, not a distributed service. No production use.
 
@@ -145,7 +146,7 @@ Startup overhead, audit append and verify against log length, cache PUT and GET 
 |---|---|
 | `sandbox/identity.py` | Signed task tokens and scope matching |
 | `sandbox/keys.py` | Keyring, rotation, retirement, revocation |
-| `sandbox/runner.py` | Per-task container, work dir, docker flags |
+| `sandbox/runner.py` | Per-task container, input dir, docker flags, output cap |
 | `sandbox/report.py`, `sandbox/report_html.py` | Offline text, JSON and HTML task reports |
 | `sandbox/audit.py` | Hash-chained audit log |
 | `sandbox/cache.py` | HTTP remote cache with LRU, auth, timeout |

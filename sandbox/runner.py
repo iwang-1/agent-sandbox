@@ -1,5 +1,7 @@
-"""One short-lived, locked-down container per task."""
-import subprocess, uuid, os, shutil, tempfile, time
+"""One short-lived, locked-down container per task.
+Inputs are staged in a host dir (mode 0700) mounted read-only at /in. /work is a size-capped tmpfs, so a task cannot use the
+host's disk. The runner keeps at most `max_output` bytes of each of stdout and stderr and kills the container past that."""
+import subprocess, threading, uuid, os, shutil, tempfile, time
 from .identity import verify
 from .audit import AuditLog
 
@@ -15,8 +17,11 @@ def stage(work, files):
         with open(dest, "w") as f: f.write(content)
 
 
+SCRATCH = "64m"     # size of /work; tmpfs pages are charged to the container's memory limit
+
+
 def sandbox_user():
-    """uid:gid the container runs as. The per-task work dir is mode 0700 and owned by this user, so nobody else on the host
+    """uid:gid the container runs as. The per-task input dir is mode 0700 and owned by this user, so nobody else on the host
     can read or write it. A non-root host user is reused as is; root falls back to 65534 and the dir is chowned to it."""
     uid, gid = os.getuid(), os.getgid()
     return (uid, gid) if uid != 0 else (65534, 65534)
@@ -25,7 +30,8 @@ def sandbox_user():
 def docker_args(name, work, image, mem, cpus, network):
     args = ["docker", "run", "--name", name, "--pull=never", "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--user", "%d:%d" % sandbox_user(), "--pids-limit", "64", "--memory", mem, "--memory-swap", mem,
-            "--cpus", cpus, "--tmpfs", "/tmp:size=16m", "-v", f"{work}:/work:rw", "-w", "/work"]
+            "--cpus", cpus, "--tmpfs", "/tmp:size=16m", "--tmpfs", "/work:size=%s,mode=0700,uid=%d,gid=%d" % (SCRATCH, *sandbox_user()),
+            "-v", f"{work}:/in:ro", "-w", "/work"]
     if not network: args += ["--network", "none"]
     return args + [image]
 
@@ -41,9 +47,31 @@ def _remove_container(name):
     return None
 
 
+def _execute(args, timeout, cap, name):
+    """Run `args`, keeping at most `cap` bytes per stream. Past the cap the container is killed. -> (code, stdout, stderr, truncated)."""
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    bufs, over = [bytearray(), bytearray()], threading.Event()
+
+    def pump(stream, buf):
+        while chunk := os.read(stream.fileno(), 65536):
+            room = cap - len(buf); buf += chunk[:room]
+            if len(chunk) > room and not over.is_set():
+                over.set()      # kill from another thread: this one must keep draining the pipe or the flood stalls the kill
+                threading.Thread(target=subprocess.run, args=(["docker", "kill", name],), kwargs={"capture_output": True, "timeout": 30}, daemon=True).start()
+    ts = [threading.Thread(target=pump, args=(st, b), daemon=True) for st, b in ((p.stdout, bufs[0]), (p.stderr, bufs[1]))]
+    for t in ts: t.start()
+    try:
+        code = p.wait(timeout)
+    except subprocess.TimeoutExpired:
+        p.kill(); raise
+    finally:
+        for t in ts: t.join(5)
+    return code, bytes(bufs[0]).decode(errors="replace"), bytes(bufs[1]).decode(errors="replace"), over.is_set()
+
+
 def run_in_sandbox(secret, token, log: AuditLog, command: list, files: dict | None = None,
-                   image="python:3.12-alpine", timeout=20, mem="128m", cpus="0.5", network=False):
-    """Run a command in a fresh task directory and record execution and cleanup separately."""
+                   image="python:3.12-alpine", timeout=20, mem="128m", cpus="0.5", network=False, max_output=1 << 20):
+    """Run a command in a fresh container and record execution and cleanup separately."""
     claims = verify(secret, token, "sandbox:run")
     if network:
         verify(secret, token, "sandbox:network")
@@ -66,13 +94,13 @@ def run_in_sandbox(secret, token, log: AuditLog, command: list, files: dict | No
     end = {"container": name, "code": None, "timed_out": False}
     start = time.monotonic_ns()
     try:
-        result = subprocess.run(args + command, capture_output=True, text=True, timeout=timeout)
-        end["code"] = result.returncode
-        out = {"code": result.returncode, "stdout": result.stdout,
-               "stderr": result.stderr, "timed_out": False}
+        code, stdout, stderr, truncated = _execute(args + command, timeout, max_output, name)
+        end["code"] = code
+        if truncated: end["truncated"] = True
+        out = {"code": code, "stdout": stdout, "stderr": stderr, "timed_out": False, "truncated": truncated}
     except subprocess.TimeoutExpired:
         end.update(code=-1, timed_out=True)
-        out = {"code": -1, "stdout": "", "stderr": "timeout", "timed_out": True}
+        out = {"code": -1, "stdout": "", "stderr": "timeout", "timed_out": True, "truncated": False}
     except BaseException as exc:
         end["runner_error"] = type(exc).__name__
         raise

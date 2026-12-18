@@ -65,13 +65,17 @@ def test_docker_flags_omit_network_none_only_when_network_allowed():
     assert "--network" not in runner.docker_args("n", "/w", "img", "1m", "1", network=True)
 
 
-def test_work_dir_is_owner_only_and_never_world_writable(tmp_path, monkeypatch):
+def test_input_dir_is_owner_only_read_only_mount_and_work_is_a_capped_tmpfs(tmp_path, monkeypatch):
     seen = []
-    monkeypatch.setattr(runner.subprocess, "run", lambda args, **k: seen.append((args, os.stat([a for a in args if "sbx-" in a and ":/work" in a][0].split(":")[0]).st_mode & 0o777)
-                                                                                if args[1] == "run" else None) or type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+    def fake(args, timeout, cap, name):
+        host = next(a for a in args if a.endswith(":/in:ro")).split(":")[0]
+        seen.append((os.stat(host).st_mode & 0o777, args)); return 0, "", "", False
+    monkeypatch.setattr(runner, "_execute", fake)
+    monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
     runner.run_in_sandbox(S, tok(["sandbox:run"]), audit.AuditLog(str(tmp_path / "a.jsonl")), ["true"], files={"in.txt": "x"})
-    mode = next(m for _, m in seen if m is not None)
-    assert mode == 0o700
+    mode, args = seen[0]
+    assert mode == 0o700 and not any(a.endswith(":/work:rw") for a in args)
+    assert any(a.startswith("/work:size=64m,mode=0700") for a in args)
 
 
 def test_sandbox_user_is_never_root():

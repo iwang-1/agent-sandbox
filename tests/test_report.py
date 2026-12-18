@@ -61,13 +61,17 @@ def test_runner_measures_completion_even_on_error(tmp_path, monkeypatch, outcome
     def execute(args, **kwargs):
         if args[1] == "rm":
             return subprocess.CompletedProcess(args, int(outcome == "cleanup_failure"))
+        raise AssertionError(args)
+
+    def run_task(args, timeout, cap, name):
         if outcome == "timeout":
             raise subprocess.TimeoutExpired(args, 1)
         if outcome == "runner_error":
             raise OSError("cannot start")
-        return subprocess.CompletedProcess(args, int(outcome == "nonzero"), "ok", "")
+        return int(outcome == "nonzero"), "ok", "", False
 
     monkeypatch.setattr(runner.subprocess, "run", execute)
+    monkeypatch.setattr(runner, "_execute", run_task)
     if outcome in {"runner_error", "cleanup_failure"}:
         with pytest.raises(OSError if outcome == "runner_error" else RuntimeError):
             runner.run_in_sandbox(None, None, log, ["true"])

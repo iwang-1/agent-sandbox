@@ -123,3 +123,25 @@ def test_attack_fill_work_dir_does_not_fill_the_host_beyond_the_task(tmp_path):
     # /tmp is a 16m tmpfs; writing past it fails instead of consuming host memory or disk
     attack(tmp_path, "try:\n  with open('/tmp/fill', 'wb') as f:\n    for _ in range(64): f.write(b'x' * 1024 * 1024)\n  print('ESCAPED')\n"
                      "except OSError as e: print('BLOCKED', errno.errorcode[e.errno])")
+
+
+def test_attack_fill_the_scratch_dir_stops_at_its_size_cap(tmp_path):
+    # /work is a size-capped tmpfs, so a task cannot use the host's disk (it used to be a bind mount with no cap)
+    attack(tmp_path, "try:\n  with open('/work/fill', 'wb') as f:\n    for _ in range(200): f.write(b'x' * 1024 * 1024)\n  print('ESCAPED')\n"
+                     "except OSError as e: print('BLOCKED', errno.errorcode[e.errno])")
+
+
+def test_attack_input_files_are_read_only_inside_the_sandbox(tmp_path):
+    out = attack(tmp_path, "try: open('/in/in.txt', 'w'); print('ESCAPED')\nexcept OSError as e: print('BLOCKED', errno.errorcode[e.errno])", files={"in.txt": "x"})
+    assert "EROFS" in out["stdout"]
+
+
+def test_attack_print_gigabytes_cannot_exhaust_the_host_process(tmp_path):
+    # the runner keeps at most max_output bytes per stream and kills the container once a stream goes over
+    out, _ = run(tmp_path, "import sys\nwhile True: sys.stdout.write('x' * 65536)", timeout=30, max_output=1 << 20)
+    assert out["truncated"] and len(out["stdout"]) == 1 << 20 and not out["timed_out"]
+
+
+def test_attack_stderr_flood_is_capped_too(tmp_path):
+    out, _ = run(tmp_path, "import sys\nwhile True: sys.stderr.write('e' * 65536)", timeout=30, max_output=1 << 20)
+    assert out["truncated"] and len(out["stderr"]) <= 1 << 20
