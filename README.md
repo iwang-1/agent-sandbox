@@ -51,10 +51,10 @@ flowchart LR
 
 - **Identity (`sandbox/identity.py`)**: HMAC-signed tokens naming agent, task, resource globs and expiry. `verify()` raises `Denied` for bad signatures, expiry, malformed input, non-canonical resources (`..`, `//`, backslash, NUL) and out-of-scope resources.
 - **Keys (`sandbox/keys.py`)**: key id and token id per token; rotate keys, retire old ones, revoke one token or a whole task; revocations persist to a file.
-- **Runner (`sandbox/runner.py`)**: one container per task, always force-removed, hard timeout. `sandbox:run` scope to start. Network is off by default. `allow_hosts=["pypi.org"]` opens only those hosts (see below); `network=True` is the unrestricted option and needs `sandbox:network`. Inputs sit in a fresh 0700 host directory mounted read-only at `/in`; `/work` is a 64 MiB tmpfs, so a task cannot use host disk. At most 1 MiB of stdout and of stderr is kept (`max_output`); past that the container is killed and the result says `truncated`.
-- **Egress allowlist (`sandbox/egress_proxy.py`, `Egress` in the runner)**: with `allow_hosts`, the sandbox sits on a per-task Docker `--internal` network whose only neighbour is a small CONNECT proxy container. The proxy tunnels only to `host[:port]` entries (port defaults to 443), resolves each name once and refuses non-public addresses (loopback, LAN, metadata) unless `egress_allow_private=True`. Each host needs its own token scope, `sandbox:network:<host>`; the general `sandbox:network` scope grants none. The proxy's ALLOW and DENY lines go into the `sandbox.end` audit record. HTTPS and other tunnelled traffic only: plain `http://` through the proxy gets 405.
+- **Runner (`sandbox/runner.py`)**: one container per task, always force-removed, hard timeout. `sandbox:run` scope to start. Network is off by default. `allow_hosts=["pypi.org"]` opens only those hosts (see below); `network=True` is the unrestricted option and needs `sandbox:network`. Inputs sit in a fresh 0700 host directory mounted read-only at `/in`; `/work` is a 64 MiB tmpfs, so a task cannot use host disk. At most 1 MiB of stdout and of stderr is kept (`max_output`); past that the container is killed and the result says `truncated`. `run_in_sandbox(secret, token, log, command, ...)` also takes `files` (name to text, staged into `/in`), `image` (default `python:3.12-alpine`, never pulled for you), `timeout` (20 s), `mem` (`"128m"`) and `cpus` (`"0.5"`). It returns `code`, `stdout`, `stderr`, `timed_out` and `truncated`, and raises `RuntimeError` if cleanup fails.
+- **Egress allowlist (`sandbox/egress_proxy.py`, `Egress` in the runner)**: with `allow_hosts`, the sandbox sits on a per-task Docker `--internal` network whose only neighbour is a small CONNECT proxy container. The proxy tunnels only to `host[:port]` entries (port defaults to 443), resolves each name once and refuses non-public addresses (loopback, LAN, metadata) unless `egress_allow_private=True`. Each host needs its own token scope, `sandbox:network:<host>`; the general `sandbox:network` scope grants none. The proxy's ALLOW and DENY lines go into the `sandbox.end` audit record. HTTPS and other tunnelled traffic only: plain `http://` through the proxy gets 405. Code in the sandbox must use the `HTTPS_PROXY` variable the runner sets. The proxy takes at most 32 connections, each for up to 300 s, and IPv6 literals are not supported.
 - **Audit (`sandbox/audit.py`)**: append-only JSONL, each record hashes the previous one. Optional HMAC key; `verify(path, key, head)` can check the log ends at a head hash you stored elsewhere.
-- **Cache (`sandbox/cache.py`)**: a separate service for the host side (a sandbox has no network, so it cannot reach it). It takes the HTTP shape Bazel's `--remote_cache` uses (`/cas/<sha256>`, `/ac/<sha256>`). Disk-backed, in-memory LRU index to a byte budget, atomic writes, hash checks on `/cas` PUT and GET, optional bearer token, per-connection read timeout.
+- **Cache (`sandbox/cache.py`)**: a separate service for the host side (a sandbox has no network, so it cannot reach it). It takes the HTTP shape Bazel's `--remote_cache` uses (GET, HEAD and PUT on `/cas/<sha256>` and `/ac/<sha256>`). Disk-backed, in-memory LRU index to a byte budget, atomic writes, hash checks on `/cas` PUT and GET, optional bearer token, per-connection read timeout.
 
 ## Quickstart
 
@@ -71,6 +71,8 @@ SANDBOX_DOCKER_TESTS=1 python -m pytest tests/docker -v   # 43 container tests: 
 python demo.py                                             # one allowed task in a container, two denied, tamper check
 python bench/run.py all && python bench/report.py          # regenerate results/*.json and RESULTS.md
 ```
+
+`bench/run.py` also takes `startup`, `audit`, `cache` or `tokens` to run one benchmark.
 
 Using the cache with auth:
 
@@ -97,6 +99,8 @@ Docker measurements below.
 ![Offline lifecycle report with overlapping attempts, a successful retry and one unfinished task](results/lifecycle.png)
 
 For a completed, unkeyed run, replace `--demo` with the log path.
+The command line takes no key; for a keyed log call
+`sandbox.report.summarize(path, key=key, head=head)` (`head` is optional).
 Use `--strict` in CI to print the report and exit 1 for an empty run,
 an unsuccessful attempt or a cleanup failure. A successful retry leaves
 the earlier attempt visible. Malformed records produce a diagnostic and exit 2.
